@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
-"""Select frames per segment from frame_stats JSON: time bins, sharpest frame per bin, sparse when stationary.
+"""Select frames per segment from frame_stats JSON: time bins, sharpest frame per bin.
 Usage: select_frames.py OUT_JSON SEG[:t0-t1] ... [--dt 0.33] [--dt_still 2.0]
+Sparse bins when stationary (--dt_still) are off by default: slow walking was judged still and left 2-3 s gaps
+(5-6 m position errors on a department-building floor), and real recordings almost never stop.
 Relative sharpness = min over lenses of sharp / rolling-median(sharp, +-1 s) -> robust to scene content.
 Stationary = 1 s mean of low-res frame difference < --diff_thr and gyro < --gyro_thr (acc_std is unreliable: slow walking looks still).
 """
@@ -14,7 +16,7 @@ ap = argparse.ArgumentParser()
 ap.add_argument("out")
 ap.add_argument("segs", nargs="+")
 ap.add_argument("--dt", type=float, default=0.33)
-ap.add_argument("--dt_still", type=float, default=2.0)
+ap.add_argument("--dt_still", type=float, default=None, help="bin length when stationary (default: same as --dt)")
 ap.add_argument("--diff_thr", type=float, default=1.6)
 ap.add_argument("--gyro_thr", type=float, default=10.0)
 ap.add_argument("--min_rel", type=float, default=0.6)
@@ -35,6 +37,7 @@ for spec in a.segs:
         med[i] = np.median(sharp[lo:hi], axis=0)
     rel = (sharp / np.maximum(med, 1e-6)).min(1)
     dif = np.convolve(np.array(st["imgdiff"]), np.ones(2 * half + 1) / (2 * half + 1), mode="same")
+    dt_still = a.dt if a.dt_still is None else a.dt_still
     still = (dif < a.diff_thr) & (np.array(st["gyro"]) < a.gyro_thr)
     t0, t1 = 0.0, t[-1]
     if rng:
@@ -43,7 +46,7 @@ for spec in a.segs:
     while cur < t1:
         i0 = int(np.searchsorted(t, cur))
         # bin length depends on whether the bin start is stationary
-        step = a.dt_still if still[min(i0, n - 1)] else a.dt
+        step = dt_still if still[min(i0, n - 1)] else a.dt
         i1 = int(np.searchsorted(t, min(cur + step, t1 + 1e-9)))
         if i1 > i0:
             cand = np.arange(i0, i1)

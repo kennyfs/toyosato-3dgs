@@ -2,7 +2,7 @@
 """Add newly rendered frames to an existing SfM database without disturbing its cameras, rig or frame ids:
 features are extracted into each view's existing camera, the new images get rig frames like the old ones, and they
 are matched with their temporal neighbours (old and new) only. Register them afterwards with register_new.py.
-Usage: add_frames.py DB ROOT NEW_FRAMES_JSON [--offsets 6] [--old_each_side 2] [--threads 40]
+Usage: add_frames.py DB ROOT NEW_FRAMES_JSON [--offsets 6] [--old_each_side 2] [--threads 40] [--peak 0.0022]
 NEW_FRAMES_JSON: {seg: [frame indices]} (images ROOT/images/VIEW/SEG_IDX.jpg must exist)
 """
 import argparse, json, os, sqlite3, sys, time
@@ -15,6 +15,7 @@ ap.add_argument("db"); ap.add_argument("root"); ap.add_argument("new")
 ap.add_argument("--offsets", type=int, default=6); ap.add_argument("--old_each_side", type=int, default=2)
 ap.add_argument("--threads", type=int, default=40); ap.add_argument("--max_view_angle", type=float, default=60.0)
 ap.add_argument("--max_features", type=int, default=4096)
+ap.add_argument("--peak", type=float, default=0.0, help="SIFT peak threshold (0 = COLMAP default); lower it for dark, low-contrast frames")
 a = ap.parse_args()
 new = json.load(open(a.new))
 db = sqlite3.connect(a.db)
@@ -38,6 +39,7 @@ for v in views:
     reader.mask_path = os.path.join(a.root, "masks")
     ext = pycolmap.FeatureExtractionOptions(); ext.num_threads = a.threads; ext.use_gpu = False
     ext.sift.max_num_features = a.max_features; ext.sift.max_num_orientations = 1
+    if a.peak > 0: ext.sift.peak_threshold = a.peak
     pycolmap.extract_features(a.db, os.path.join(a.root, "images"), image_names=todo[v],
                               camera_mode=pycolmap.CameraMode.SINGLE, reader_options=reader, extraction_options=ext,
                               device=pycolmap.Device.cpu)

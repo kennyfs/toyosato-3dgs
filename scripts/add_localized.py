@@ -3,7 +3,7 @@
 training scene, using the scene's own world transform. Old frames, their holdout flags and points stay unchanged, so
 before/after holdout PSNR is comparable; new frames within --hold_gap source frames of a holdout frame are left out
 (near-duplicate views would inflate it). New frames are never holdout; each takes the appearance id of its nearest
-old frame (same lens, same moment in time).
+old frame (same lens, same moment in time); frames of a clip that has no old frames get new ids.
 Usage: add_localized.py SCENE_DIR POSES_JSON ROOT OUT_DIR [--ref L1C] [--views L0C,...]
 """
 import argparse, json, os, sys
@@ -30,22 +30,23 @@ for f in old:
     if f["holdout"]: sg, nm = f["frame_key"].split("_"); hold.setdefault(sg, set()).add(int(nm))
 hold = {k: np.array(sorted(v)) for k, v in hold.items()}; n_skip = 0
 for k in okeys: onum.setdefault(k.split("_")[0], []).append((int(k.split("_")[1]), k))
-add = []; n_ok = 0
+add = []; n_ok = 0; next_app = max(f["app"] for f in old) + 1
 for key, p in sorted(P.items()):
     if not p.get("ok", True) or key in app_of: continue
     seg, num = key.split("_"); cands = onum.get(seg)
-    if not cands: continue
     if seg in hold and np.min(np.abs(hold[seg] - int(num))) <= a.hold_gap:
         n_skip += 1; continue  # near-duplicate of a holdout view: would leak into the holdout PSNR
-    near = min(cands, key=lambda x: abs(x[0] - int(num)))[1]
+    if cands: near = min(cands, key=lambda x: abs(x[0] - int(num)))[1]; app = app_of[near]
+    else:     # a clip that is not in the scene at all (localized with --global_segs): new appearance ids, one per lens
+        app = {v: next_app + vr.defs[v][0] for v in a.views.split(",")}; next_app += 2
     Rrw, trw = np.array(p["R"]), np.array(p["t"]); n_ok += 1
     for v in a.views.split(","):
         name = f"{v}/{key}.jpg"
-        if v not in app_of[near] or not os.path.exists(os.path.join(a.root, "images", name)): continue
+        if v not in app or not os.path.exists(os.path.join(a.root, "images", name)): continue
         Rv, tv = cam_from_ref(v); R = Rv @ Rrw; t = Rv @ trw + tv
         Rn = R @ Rw.T; tn = s * t - Rn @ Tw[:3, 3]; W = np.eye(4); W[:3, :3], W[:3, 3] = Rn, tn
         add.append({"image": name, "mask": name + ".png", "w": vr.size, "h": vr.size, "K": [vr.f, vr.f, vr.c, vr.c],
-                    "w2c": W.tolist(), "app": app_of[near][v], "holdout": False, "frame_key": key, "view": v, "added": True})
+                    "w2c": W.tolist(), "app": app[v], "holdout": False, "frame_key": key, "view": v, "added": True})
 os.makedirs(a.out, exist_ok=True)
 for fn in ("points.npy", "transform.json"):
     src = os.path.join(os.path.abspath(a.scene), fn)

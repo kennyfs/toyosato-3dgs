@@ -129,7 +129,8 @@ for p in sorted(glob.glob(os.path.join(photo_dir, "*.jpg"))):
                  "lat": deg("GPS GPSLatitude", "GPS GPSLatitudeRef"), "lon": deg("GPS GPSLongitude", "GPS GPSLongitudeRef"),
                  "size": os.path.getsize(p), "md5": md5(p)})
 with open(os.path.join(out_dir, "photos.csv"), "w", newline="") as fh:
-    w = csv.DictWriter(fh, fieldnames=list(rows[0].keys()))
+    w = csv.DictWriter(fh, fieldnames=list(rows[0].keys()) if rows else ["file", "group", "model", "datetime", "offset", "w", "h",
+                       "orientation", "focal_mm", "focal35", "lat", "lon", "size", "md5"])   # no photos: header only
     w.writeheader()
     w.writerows(rows)
 print("photos:", len(rows))

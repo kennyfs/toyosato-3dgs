@@ -4,8 +4,13 @@ between registered ones. For each new frame: SIFT on its SfM views (same setting
 match each view to the same view of the nearest registered frames before and after it (ratio + cross check),
 take the 3D points of the matched old keypoints, and solve the rig pose with generalized absolute pose (LO-RANSAC +
 refinement). Accepted only if enough inliers and close to the pose interpolated between the neighbours.
+A clip that is not in the model at all (no registered neighbours) is localized with --global_segs: its keypoints are
+matched directly to the 3D points seen by the registered images of the named clips (one mean descriptor per point,
+faiss index, ratio test against the whole set), and a pose is accepted if it has enough inliers and lies near the line between the
+poses solved for the frames before and after it.
 Usage: localize_frames.py MODEL DB VIEWS_ROOT NEW_ROOT FRAMES_JSON OUT_JSON [--seg 371] [--nb 2] [--workers 32]
        [--test N]   (instead: re-localize N registered frames from their neighbours and report the errors)
+       [--global_segs 017,019 [--global_ratio 0.8] [--global_every 1]]   (with --test: the points of the other clips only)
 OUT_JSON: {frame_key: {"R": rig_from_world 3x3, "t": [3], "inliers": n, "rms_px": e}} in SfM coordinates
 (rig = ref view L1C, as in export_scene.py).
 """
@@ -26,6 +31,8 @@ ap.add_argument("--ref", default="L1C"); ap.add_argument("--nb", type=int, defau
 ap.add_argument("--workers", type=int, default=32); ap.add_argument("--test", type=int, default=0)
 ap.add_argument("--min_inliers", type=int, default=80); ap.add_argument("--max_dt", type=float, default=0.5)
 ap.add_argument("--max_drot", type=float, default=20.0)
+ap.add_argument("--global_segs", default="", help="match to the 3D points of these clips instead of neighbouring frames")
+ap.add_argument("--global_ratio", type=float, default=0.8); ap.add_argument("--global_every", type=int, default=1)
 a = ap.parse_args()
 cv2.setNumThreads(1)
 VIEWS = a.views.split(",")
@@ -60,7 +67,11 @@ def p3d_of(image_id):
 XYZ = {pid: p.xyz for pid, p in rec.points3D.items()}
 
 static = {}
-for v in VIEWS:  # per-view static SfM mask = an existing mask file that is a hard link (frames without detections)
+for v in VIEWS:  # per-view static SfM mask: the clip's own (_static_VIEW_SEG.png, sfm_masks.py --per_seg), the common one,
+    # else an existing mask file that is a hard link (frames without detections)
+    for p in (os.path.join(a.root, "masks", f"_static_{v}_{a.seg}.png"), os.path.join(a.root, "masks", f"_static_{v}.png")):
+        if os.path.exists(p): static[v] = cv2.imread(p, cv2.IMREAD_GRAYSCALE); break
+    if v in static: continue
     d = os.path.join(a.root, "masks", v)
     for f in sorted(os.listdir(d)):
         if os.stat(os.path.join(d, f)).st_nlink > 1:
@@ -79,6 +90,34 @@ def interp_pose(fn, nb):
     rs = Slerp([0, 1], Rot.from_matrix([reg[f0]["R"], reg[f1]["R"]]))
     R = rs([w]).as_matrix()[0]; C = (1 - w) * C0 + w * C1
     return R, -R @ C
+
+GI = GX = None
+def build_global():
+    """One descriptor (mean over its observations) and position per 3D point seen by the registered images of
+    --global_segs. Built in the parent before the pool forks, so the workers share it."""
+    global GI, GX
+    import sqlite3, faiss
+    faiss.omp_set_num_threads(1)   # before any faiss call: a parent that has an OpenMP thread pool must not fork
+    segs = set(a.global_segs.split(",")); ims = []
+    for img in rec.images.values():
+        base = img.name.split("/")[1]
+        if img.has_pose and base.split("_")[0] in segs: ims.append((base, img.image_id))
+    fr = sorted({b for b, _ in ims}); keepf = set(fr[::a.global_every]); ims = [i for b, i in ims if b in keepf]
+    ids = {i: p3d_of(i) for i in ims}
+    allp = np.unique(np.concatenate([v[v >= 0] for v in ids.values()]))
+    S = np.zeros((len(allp), 128), np.float32); cnt = np.zeros(len(allp), np.float32); nrm = np.zeros(len(allp), np.float32)
+    db = sqlite3.connect(f"file:{a.db}?mode=ro", uri=True)
+    for i in ims:
+        r, c, blob = db.execute("select rows, cols, data from descriptors where image_id=?", (i,)).fetchone()
+        de = np.frombuffer(blob, np.uint8).reshape(r, c); sel = ids[i] >= 0
+        k = np.searchsorted(allp, ids[i][sel]); d = de[sel].astype(np.float32) / 512.0   # a point occurs once per image
+        S[k] += d; cnt[k] += 1; nrm[k] += np.linalg.norm(d, axis=1)
+    db.close()
+    GD = np.ascontiguousarray(S / np.maximum(np.linalg.norm(S, axis=1, keepdims=True), 1e-9) * (nrm / cnt)[:, None], np.float32)
+    GX = np.array([XYZ[int(q)] for q in allp])
+    GI = faiss.IndexIVFFlat(faiss.IndexFlatL2(128), 128, int(np.clip(len(GD) // 250, 64, 4096)))   # approximate nearest neighbours:
+    GI.train(GD[:: max(1, len(GD) // 200000)]); GI.add(GD); GI.nprobe = 32                         # exact search costs ~80 s per view
+    print(f"global: {len(allp)} points from {len(ims)} images of {sorted(segs)}", flush=True)
 
 DBC = {}
 def old_feats(image_id):
@@ -125,12 +164,21 @@ CFR_RIGID = [pycolmap.Rigid3d(pycolmap.Rotation3d(CFR[v][0]), CFR[v][1]) for v i
 
 def localize(job):
     fn, img_root, exclude = job
-    nb = neighbours(fn, exclude)
+    nb = [] if a.global_segs else neighbours(fn, exclude)
     p2, p3, ci = [], [], []
     for vi, v in enumerate(VIEWS):
         path = os.path.join(img_root, "images", v, f"{a.seg}_{fn:06d}.jpg")
         if not os.path.exists(path): continue
         k, d = sift(path, v)
+        if a.global_segs:
+            best = {}                                          # 3D point -> (distance, keypoint): one keypoint per point and view
+            if len(d) >= 2:
+                D, I = GI.search(np.ascontiguousarray(d, np.float32), 2); D = np.sqrt(np.maximum(D, 0))
+                for q in np.where((D[:, 0] < a.global_ratio * D[:, 1]) & (D[:, 0] < 0.7))[0]:
+                    if I[q, 0] not in best or D[q, 0] < best[I[q, 0]][0]: best[int(I[q, 0])] = (D[q, 0], int(q))
+            for pi, (_, qi) in best.items():
+                p2.append(k[qi]); p3.append(GX[pi]); ci.append(vi)
+            continue
         used = {}
         for o in nb:
             iid = reg[o]["img"].get(v)
@@ -148,9 +196,11 @@ def localize(job):
                                                                  CFR_RIGID, [CAM] * len(VIEWS), ro)
     if res is None: return fn, None, "ransac failed"
     rw = res["rig_from_world"]; R = rw.rotation.matrix(); t = np.asarray(rw.translation); ni = int(res["num_inliers"])
-    Ri, ti = interp_pose(fn, nb)
-    C = -R.T @ t; Ci = -Ri.T @ ti
-    dt = float(np.linalg.norm(C - Ci)); dr = float(np.degrees((Rot.from_matrix(R) * Rot.from_matrix(Ri).inv()).magnitude()))
+    if a.global_segs: dt = dr = 0.0                      # no neighbours: the temporal check runs after all frames are solved
+    else:
+        Ri, ti = interp_pose(fn, nb)
+        C = -R.T @ t; Ci = -Ri.T @ ti
+        dt = float(np.linalg.norm(C - Ci)); dr = float(np.degrees((Rot.from_matrix(R) * Rot.from_matrix(Ri).inv()).magnitude()))
     inl = np.asarray(res["inlier_mask"], bool)
     P2, P3, CI = np.array(p2)[inl], np.array(p3)[inl], np.array(ci)[inl]
     err = []
@@ -174,12 +224,26 @@ if __name__ == "__main__":
         jobs = [(int(f), a.new_root, None) for f in new if f not in reg]
     print(f"{len(jobs)} frames to localize ({'test' if a.test else 'new'})", flush=True)
     out = {}; fails = {}
+    if a.global_segs:
+        if a.test: a.global_segs = ",".join(x for x in a.global_segs.split(",") if x != a.seg)
+        build_global()
     with Pool(a.workers) as pool:
         cs = max(1, len(jobs) // (a.workers * 4))
         for k, (fn, r, why) in enumerate(pool.imap_unordered(localize, jobs, chunksize=cs)):
             if r is None: fails[fn] = why
             else: out[f"{a.seg}_{fn:06d}"] = r
             if (k + 1) % 100 == 0: print(f"  {k + 1}/{len(jobs)} {time.time() - t0:.0f}s", flush=True)
+    if a.global_segs:   # temporal check: a pose far from the line between the poses of the frames around it is a mismatch
+        ks = sorted(k for k, r in out.items() if r["inliers"] >= a.min_inliers)
+        Cs = {k: -np.array(out[k]["R"]).T @ np.array(out[k]["t"]) for k in ks}; num = lambda k: int(k.split("_")[1])  # noqa: E731
+        for i, k in enumerate(ks):
+            if 0 < i < len(ks) - 1:
+                k0, k1 = ks[i - 1], ks[i + 1]; w = (num(k) - num(k0)) / (num(k1) - num(k0))
+                dev = float(np.linalg.norm(Cs[k] - ((1 - w) * Cs[k0] + w * Cs[k1]))); base = float(np.linalg.norm(Cs[k1] - Cs[k0]))
+            else:
+                kn = ks[1] if i == 0 else ks[-2]; dev = 0.0; base = float(np.linalg.norm(Cs[k] - Cs[kn])) if len(ks) > 1 else 0.0
+                dev = max(0.0, base - 4 * a.max_dt)
+            out[k]["d_interp"] = dev; out[k]["ok"] = bool(dev <= a.max_dt + 0.5 * base)
     ok = [r for r in out.values() if r["ok"]]
     print(f"done {time.time() - t0:.0f}s: solved {len(out)}, accepted {len(ok)}, failed {len(fails)}", flush=True)
     if ok:

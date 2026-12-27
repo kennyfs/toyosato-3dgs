@@ -15,6 +15,7 @@ import numpy as np
 import pycolmap
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+from toyo.sfm_match import match_pairs_distributed  # noqa: E402
 from toyo.views import ViewRig  # noqa: E402
 
 ap = argparse.ArgumentParser()
@@ -30,7 +31,7 @@ ap.add_argument("--steps", default="extract,rig,match,map")
 ap.add_argument("--extra_pairs", default="", help="text file with extra 'imgA imgB' pairs to match")
 ap.add_argument("--pairs", default="smart", help="smart (view-adjacent sequential pairs) | colmap (match_sequential + expand_rig)")
 ap.add_argument("--max_view_angle", type=float, default=60.0, help="smart: match views whose rig axes differ by <= this")
-ap.add_argument("--quad", default="16,32,64", help="smart: extra frame offsets beyond --overlap")
+ap.add_argument("--quad", default="", help="smart: extra frame offsets beyond --overlap (e.g. 16,32,64). Off by default since 12/16: within-clip long-offset pairs matched repeated corridor modules to each other (test site, fl4: L1 jumps and the stairwell kink disappeared without them)")
 ap.add_argument("--vocab", default="", help="vocab tree (faiss) for retrieval pairs (loop closure / cross-segment)")
 ap.add_argument("--vocab_views", default="L1C,L1L,L1R,L0L,L0R", help="query views for retrieval")
 ap.add_argument("--vocab_every", type=int, default=2, help="query every k-th frame")
@@ -43,8 +44,15 @@ ap.add_argument("--map_segs", default="", help="map step only: comma list of seg
                 "Use when segments look alike (wings, floors) and cross-segment matches are aliased.")
 ap.add_argument("--map_ranges", default="", help="map step only: comma list SEG:FROM-TO (frame numbers, inclusive); "
                 "maps just these frames, e.g. to rebuild a weak stretch on its own and merge chunks later by Sim3")
+ap.add_argument("--map_views", default="", help="map step only: comma list of views to reconstruct (e.g. L1C,L1L,L1R,L0L,L0R); "
+                "fewer views per frame make the global mapper faster")
 ap.add_argument("--db", default="", help="database path (default OUT/database.db), e.g. a filtered copy for the map step")
 ap.add_argument("--tag", default="", help="suffix for the sparse output directory and the log")
+ap.add_argument("--hosts", default="", help="comma list of ssh hosts that take an equal share of every imported pair list "
+                "(smart / vocab far / extra); the feature database is copied there once (toyo/sfm_match.py)")
+ap.add_argument("--remote_dir", default=os.path.join(os.environ.get("DATA", "/tmp"), "match_remote"),
+                help="work dir on the --hosts (default $DATA/match_remote: same data path on every workstation)")
+ap.add_argument("--remote_threads", type=int, default=16, help="matching threads per remote host (peak ~2x runnable)")
 a = ap.parse_args()
 os.makedirs(a.out, exist_ok=True)
 db_path = a.db or os.path.join(a.out, "database.db")
@@ -82,7 +90,19 @@ if "extract" in steps:
     # The intrinsics are exact (virtual pinhole views): mark the focal length as known, otherwise every pair is verified
     # with a fundamental matrix, which is degenerate on close walls (see docs/HANDOFF.md, reverify_calibrated.py).
     import sqlite3
-    _db = sqlite3.connect(db_path); _db.execute("UPDATE cameras SET prior_focal_length = 1"); _db.commit(); _db.close()
+    _db = sqlite3.connect(db_path); _db.execute("UPDATE cameras SET prior_focal_length = 1")
+    # Adding images to an existing database makes COLMAP create a second camera per folder; the rig step needs one
+    # camera per view, so fold the duplicates (identical parameters) into the first camera of each folder.
+    _first = {}
+    for _name, _cam in _db.execute("SELECT name, camera_id FROM images ORDER BY camera_id").fetchall():
+        _first.setdefault(_name.split("/")[0], _cam)
+    _par = {r[0]: r[1:] for r in _db.execute("SELECT camera_id, model, width, height, params FROM cameras")}
+    for _v, _keep in _first.items():
+        for (_cam,) in _db.execute("SELECT DISTINCT camera_id FROM images WHERE name LIKE ? AND camera_id != ?", (_v + "/%", _keep)).fetchall():
+            assert _par[_cam] == _par[_keep], f"cameras {_cam} and {_keep} of view {_v} differ"
+            _db.execute("UPDATE images SET camera_id = ? WHERE camera_id = ?", (_keep, _cam))
+            _db.execute("DELETE FROM cameras WHERE camera_id = ?", (_cam,)); print(f"view {_v}: camera {_cam} folded into {_keep}", flush=True)
+    _db.commit(); _db.close()
 
 if "rig" in steps:
     # cam_from_ref = cam_from_rig(v) * rig_from_cam(ref)
@@ -132,17 +152,19 @@ if "match" in steps:
     mo.use_gpu = False
     mo.skip_image_pairs_in_same_frame = True
     vo = pycolmap.TwoViewGeometryOptions()
-    vo.filter_stationary_matches = True
+    vo.filter_stationary_matches = True  # same options as toyo/sfm_match.py (used for imported pair lists)
+
+    def match_pair_file(pf):
+        match_pairs_distributed(db_path, pf, mo.num_threads, [h for h in a.hosts.split(",") if h], a.remote_dir,
+                                a.remote_threads, log=lambda m: print(m, flush=True))
+
     if a.pairs == "smart":
         pairs, vp = smart_pairs()
         pf = os.path.join(a.out, "pairs_smart.txt")
         with open(pf, "w") as fh:
             fh.writelines(f"{x} {y}\n" for x, y in pairs)
         print(f"smart pairs {len(pairs)} ({len(vp)} view pairs: {vp})", flush=True)
-        ip = pycolmap.ImportedPairingOptions()
-        ip.match_list_path = pf
-        pycolmap.match_image_pairs(db_path, matching_options=mo, pairing_options=ip, verification_options=vo,
-                                   device=pycolmap.Device.cpu)
+        match_pair_file(pf)
         log["n_pairs_smart"] = len(pairs)
     else:
         po = pycolmap.SequentialPairingOptions()
@@ -187,10 +209,7 @@ if "match" in steps:
                 fh.writelines(f"{x} {y}\n" for x, y in kept)
             print(f"vocab: {len(cand)} candidates, {len(kept)} far pairs (gap >= {a.vocab_min_gap}) kept", flush=True)
             log["n_vocab_cand"], log["n_vocab_far"] = len(cand), len(kept)
-            ip = pycolmap.ImportedPairingOptions()
-            ip.match_list_path = pf
-            pycolmap.match_image_pairs(db_path, matching_options=mo, pairing_options=ip, verification_options=vo,
-                                       device=pycolmap.Device.cpu)
+            match_pair_file(pf)
         else:
             pycolmap.match_vocabtree(db_path, matching_options=mo, pairing_options=vt, verification_options=vo,
                                      device=pycolmap.Device.cpu)
@@ -199,10 +218,7 @@ if "match" in steps:
         print("match vocab", log["match_vocab_s"], len(q), "queries", flush=True)
     if a.extra_pairs:
         t = tic()
-        ip = pycolmap.ImportedPairingOptions()
-        ip.match_list_path = a.extra_pairs
-        pycolmap.match_image_pairs(db_path, matching_options=mo, pairing_options=ip, verification_options=vo,
-                                   device=pycolmap.Device.cpu)
+        match_pair_file(a.extra_pairs)
         log["match_extra_s"] = time.time() - t
         print("match extra", log["match_extra_s"], flush=True)
 
@@ -217,6 +233,10 @@ if "map" in steps:
             return any(sg == s0 and lo <= int(fr_) <= hi for s0, lo, hi in rr)
         map_names = [n for n in names if in_r(n)]
         print("map_ranges:", len(map_names), "images", flush=True)
+    if a.map_views:
+        mv = set(a.map_views.split(","))
+        map_names = [n for n in (map_names or names) if n.split("/")[0] in mv]
+        print("map_views:", len(map_names), "images", flush=True)
     os.makedirs(sp, exist_ok=True)
     if a.mapper == "global":
         go = pycolmap.GlobalPipelineOptions()
