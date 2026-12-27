@@ -141,7 +141,7 @@ The user's CLAUDE.md is the authority. The summary below covers the rules that a
    - `scripts/audit_people.py` runs YOLO and CLIP (v1 prompts) on rendered frames and makes a sheet of flagged crops. Blurry renders of anime posters also get flagged, so read the sheet yourself.
    - For an independent opinion, the user approved `agy -p "..." --model gemini-4-neon-medium --add-dir DIR`. Give it contact sheets and concrete questions, not your conclusions.
    - **The user's rule: blur where the camera passes through or very close to an object is expected and is not a defect.** Floaters are points or blobs hanging in free space.
-9. **Viewer** (`viewer/index.html`). 🟡
+9. **Viewer** (`viewer/`; files, keys, URL switches and tests: `viewer/README.md`). 🟡
    - three.js 0.180 with Spark 2.4.0, both vendored in `viewer/lib` so the viewer works offline.
    - `SparkRenderer({blurAmount: 0.3})` because training used antialiasing.
    - `scripts/make_viewer_meta.py` computes the gravity-levelling quaternion, the start pose and the capture-path waypoints.
@@ -232,11 +232,15 @@ The user's CLAUDE.md is the authority. The summary below covers the rules that a
   `/content/xfer_key`; `vm.env` exports `SITE`, `GD`, `WS_SSH`. Data and results dirs are named per job.
 
 - **Viewer and publishing.** One viewer (`viewer/`) for all sites. Site texts (title, about line, scene names per
-  language) are `sites/<site>/viewer/site.json`, loaded next to `scenes.json`; `scripts/pages_deploy.sh` copies it into
-  the deploy folder if missing.
+  language, names of view cells) are `sites/<site>/viewer/site.json`, loaded next to `scenes.json`; `scripts/pages_deploy.sh`
+  copies it into the deploy folder if missing.
+  - `scripts/viewer_build.sh OUT DATA SITE` assembles a folder from the repo's viewer and a data folder (the last build: scenes,
+    `lib/`), with hard links for the big files, and checks it. The same viewer serves scenes with view cells (`cells`,
+    `autoexp` in `scenes.json`) and plain ones.
   - `scripts/kai_post.sh RUN` does everything after training on the workstation: install the SOG parts from the VM
     (or make SPZ parts here), viewer metadata, `scenes.json` with `parts` and `bytes`.
-  - Check the page on a Colab VM (`colab/kai_viewer_check.sh`), not on the workstation CPU.
+  - Check the page on a Colab VM, not on the workstation CPU: `colab/ui_check.sh` (interface, controls, picture, memory),
+    `colab/cells_check.sh` (poses of a scene with view cells), `colab/kai_viewer_check.sh`.
   - Publish with `scripts/pages_deploy.sh` (settings in `local.env`). Publish only after the privacy audit
     (`colab/kai_audit.sh`) passes and the user has approved.
 
