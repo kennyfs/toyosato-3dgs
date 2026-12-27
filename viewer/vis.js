@@ -102,7 +102,7 @@ export class Vis {
     this.worker = new Worker(new URL(`./visworker.js${version}`, import.meta.url), { type: "module" }); this.worker.onmessage = (e) => this._message(e.data);
     this.worker.onerror = (e) => this._fail(`worker: ${e.message}`);
     this.onFail = null; this.failed = ""; this.proved = false; this.strikes = 0;      // see _prove
-    this.on = false; this.sent = 0; this.level = 1; this.max = 3e6; this.sd = Math.sqrt(8); this.n = 0; this.stats = {}; this.w = 1280; this.h = 720;
+    this.on = false; this.sent = 0; this.all = false; this.level = 1; this.max = 3e6; this.sd = Math.sqrt(8); this.n = 0; this.stats = {}; this.w = 1280; this.h = 720;
     this._reset();
   }
   _reset() { this.parts = []; this.wait = new Map(); this.lists = new Set(); this.order = null; this.fresh = null; this.asked = ""; this.seq = 0; this.busy = false; this.n = 0; this.has = []; this.drawn = null; this.gain = 1; }
@@ -180,11 +180,11 @@ export class Vis {
   // ---- every frame ----
   // Asks the worker for a new order when the camera, the shown cells or the level changed since the last request.
   ask(cells, all = false) {      // all: every splat of these cells, not only what the lists say
-    if (!this.on || this.busy) return;
+    if (!this.on || this.busy) return; const soft = this.all && !all; all ||= soft;
     const c = this.camera; c.updateMatrixWorld(); const e = c.matrixWorld.elements, P = c.projectionMatrix.elements, vx = 1 / P[0], vy = 1 / P[5], tx = 1.4 * vx, ty = 1.4 * vy, lim = (v, px) => Math.max(1.4, 1 + 2 * CAP / px) * v, lx = lim(vx, this.w), ly = lim(vy, this.h);
-    const id = [cells.join(), all, this.level, this.max, tx.toFixed(4), ty.toFixed(4), lx.toFixed(3), ly.toFixed(3), ...[0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14].map((i) => e[i].toFixed(4))].join(); if (id === this.asked) return;
+    const id = [cells.join(), all, soft, this.level, this.max, tx.toFixed(4), ty.toFixed(4), lx.toFixed(3), ly.toFixed(3), ...[0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14].map((i) => e[i].toFixed(4))].join(); if (id === this.asked) return;
     this.asked = id; this.busy = true; this.sent = performance.now(); const b = new THREE.Vector3(e[12], e[13], e[14]).applyMatrix4(this.toB);
-    this.worker.postMessage({ t: "view", seq: ++this.seq, cells, all, level: this.level, max: this.max, G: this.cfg.G, probe: !this.proved, pos: [e[12], e[13], e[14]], right: [e[0], e[1], e[2]], up: [e[4], e[5], e[6]], fwd: [-e[8], -e[9], -e[10]], tx, ty, vx, vy, lx, ly, b: b.toArray() });
+    this.worker.postMessage({ t: "view", seq: ++this.seq, cells, all, soft, level: this.level, max: this.max, G: this.cfg.G, probe: !this.proved, pos: [e[12], e[13], e[14]], right: [e[0], e[1], e[2]], up: [e[4], e[5], e[6]], fwd: [-e[8], -e[9], -e[10]], tx, ty, vx, vy, lx, ly, b: b.toArray() });
   }
   // Automatic exposure goes on easing for seconds after the camera has stopped, and it only scales every colour by the same factor. The
   // splats in the slab buffer then stay as they are and only the composition is done again (a tenth of a frame's cost or less).

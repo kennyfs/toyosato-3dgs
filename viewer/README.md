@@ -84,14 +84,14 @@ back from the GPU and nothing is merged. It draws front to back in slabs and mar
 indoors about 150 splats overlap in each pixel and 40 % of them lie behind what is already opaque.
 While only the automatic exposure still changes (seconds after a stop), the drawn splats are kept and just composed again with another gain.
 
+The lists are made for a normal view (a focal length of 1000 px). Zoomed in, what they leave out as too small is no longer small, so the viewer goes
+over to the finer list and then to every splat in the view; while moving on a phone it stays at the finer list. `?zfine=0` turns this off.
+
 Make one: `colab/pvs_build.sh` (models, `lattice.npz`) then `scripts/vis_pack.py`. The SOG parts stay valid files for Spark.
 The lists belong to one model: after any change of its splats they have to be computed again (a T4 does 3-5 sample points a second).
 
 Measured on a Pixel 10 (cabled, chip power from the rail meters, `perfetto` android.power): battery saver 1.8 W walking at pixel ratio 1.5 against
 2.9 W for Spark at ratio 1; standard 60 fps at 3.1 W against 30 fps at 4.4 W; about half the GPU memory.
-
-Measured on a Pixel 10 (power of the chip): battery saver 1.8 W walking at pixel ratio 1.5, Spark 2.9 W at ratio 1; standard 60 fps at
-3.1 W, Spark 30 fps at 4.4 W; about half the GPU memory.
 
 | Parameter | Meaning |
 | --- | --- |

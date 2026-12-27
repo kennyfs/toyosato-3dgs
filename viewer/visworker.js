@@ -126,12 +126,12 @@ function weigh(C, A, step, now) {      // -> per part the clusters to draw; C.fa
     return r;
   });
 }
-let last = { t: 0, pos: [NaN, NaN, NaN], seq: -1 };
+let last = { t: 0, pos: [NaN, NaN, NaN], seq: -1, soft: false };
 function reserve(n) { if (n <= cap) return; cap = Math.ceil(n * 1.3); idx = new Uint32Array(cap); dist = new Float32Array(cap); bitsOf = new Uint32Array(dist.buffer); }
 
-function sort(v) {      // v: { cells, pos, fwd, right, up, tx, ty (view with room for turning), vx, vy (the view itself), lx, ly (beyond this no splat reaches in), b (building axes), level, max, G, seq }
+function sort(v) {      // v: { cells, pos, fwd, right, up, tx, ty (view with room for turning), vx, vy (the view itself), lx, ly (beyond this no splat reaches in), b (building axes), level, max, G, seq, all (every splat), soft (that because of the zoom: then at most max, and gone at once when the camera moves on) }
   const t0 = performance.now(), [cx, cy, cz] = v.pos, [fx, fy, fz] = v.fwd, [rx, ry, rz] = v.right, [ux, uy, uz] = v.up, { tx, ty, vx, vy, lx, ly, G } = v, sx = Math.hypot(1, tx), sy = Math.hypot(1, ty), qx = Math.hypot(1, vx), qy = Math.hypot(1, vy), zx = Math.hypot(1, lx), zy = Math.hypot(1, ly);
-  const far = !(Math.hypot(cx - last.pos[0], cy - last.pos[1], cz - last.pos[2]) < 3), step = Math.min(0.06, (t0 - last.t) / 1000) / FADE, prev = last.seq; last = { t: t0, pos: v.pos, seq: v.seq };
+  const far = (last.soft && !v.soft) || !(Math.hypot(cx - last.pos[0], cy - last.pos[1], cz - last.pos[2]) < 3), step = Math.min(0.06, (t0 - last.t) / 1000) / FADE, prev = last.seq; last = { t: t0, pos: v.pos, seq: v.seq, soft: v.soft };
   let n = 0, level = v.level;
   for (;; level++) {
     n = 0; let need = 0; const work = [];
@@ -158,6 +158,7 @@ function sort(v) {      // v: { cells, pos, fwd, right, up, tx, ty (view with ro
         }
       }
     }
+    if (n > v.max && v.soft && v.all) { v.all = false; level--; continue; }
     if (n <= v.max || level >= 2 || v.all) break;
   }
   // Counting sort, farthest first. The key is the squared distance's float32 pattern: 2048 steps for every doubling, from 2^-12 to 2^20 m2.

@@ -76,7 +76,7 @@ export class Frames {
     this.always = params.get("always") === "1";
     this.lodDefault = spark.lodSplatCount;        // undefined: Spark picks its device default
     this.pos = new THREE.Vector3(); this.quat = new THREE.Quaternion(); this.proj = new THREE.Matrix4();
-    this.invalid = true; this.lastMove = -1e9; this.lastRender = -1e9; this.lastLod = -1e9; this.ratio = 0; this.moving = false;
+    this.invalid = true; this.lastMove = -1e9; this.lastRender = -1e9; this.lastLod = -1e9; this.ratio = 0; this.moving = this.hold = false;
     this.lastTick = 0; this.nominal = Infinity; this.dts = [];
     this.readbacks = []; this.pbos = []; this.pool = params.get("pbo") !== "0";
     this.sdStill = spark.maxStdDev; this.sdMove = 0; this.onInvalidate = null;
@@ -86,7 +86,7 @@ export class Frames {
 
   setQuality(q) {
     const dev = this.touch ? "touch" : "desktop", p = this.vis ? { ...PRESETS[dev][q], ...VIS[dev][q] } : PRESETS[dev][q], num = (k) => { const v = parseFloat(this.params.get(k)); return v >= 0 ? v : null; };
-    this.quality = q;
+    this.quality = q; this.slowAll = false;
     this.fps = num("fps") ?? p.fps; this.fpsFixed = num("fps") !== null;   // ?fps= pins the cap
     const pr = num("pr");
     this.caps = { min: p.min, move: pr || p.move, still: pr || p.still, side: pr ? Infinity : p.side, shrink: p.shrink };
@@ -121,7 +121,7 @@ export class Frames {
     const moved = !cam.position.equals(this.pos) || !cam.quaternion.equals(this.quat) || !cam.projectionMatrix.equals(this.proj);
     if (moved) this.lastMove = now;
     const wasMoving = this.moving;
-    this.moving = now - this.lastMove < STILL_MS;
+    this.moving = this.hold || now - this.lastMove < STILL_MS;
     this._tick(now);
     const ratio = this._ratioFor(this.moving ? this.moveRatio : this.caps.still);
     // A sort that is wanted but neither running nor scheduled only starts from Spark's update, which runs when a frame
@@ -155,8 +155,13 @@ export class Frames {
 
   // The same with vis.js: it asks for a frame itself (invalidate) when a new order has arrived.
   _dueVis(now, moved, wasMoving, ratio) {
-    const level = this.moving ? this.levels.move : this.levels.still;
-    if (level !== this.vis.level) { this.vis.level = level; this.invalid = true; }
+    // The lists leave out splats that fill less than 1 px (level 1) or 3 px (level 2) at a focal length of 1000 px. Zoomed in, these cover zoom^2 times
+    // the area and are missed far away. So take the finer list there, and further in every splat of the (then narrow) view: that can be 2 million, so
+    // while moving only where the finer list has not been too slow, and not on phones. ?zfine=0: never.
+    const zoom = (this._ratioFor(this.caps.still) * innerHeight) / 2 / Math.tan(THREE.MathUtils.degToRad(this.camera.fov / 2)) / 1000, area = this.params.get("zfine") === "0" ? 0 : zoom * zoom;
+    let level = this.moving ? this.levels.move : this.levels.still; if (level > 1 && 3 * area > 8) level = 1;
+    const all = this.moving ? area > 8 && this.levels.move < 2 && !this.touch && !this.slowAll : area > 5;
+    if (level !== this.vis.level || all !== this.vis.all) { this.vis.level = level; this.vis.all = all; this.invalid = true; }
     if (!(this.always || moved || this.invalid || ratio !== this.ratio)) return false;
     if (this.fps > 0 && now - this.lastRender < 1000 / this.fps - 3) return false;
     if (ratio !== this.ratio) { this.ratio = ratio; this.renderer.setPixelRatio(ratio); }
@@ -204,6 +209,7 @@ export class Frames {
     if (b.ms < 1000) return;
     const lost = b.lost / b.ms;
     this.bucket = { ms: 0, lost: 0 };
+    if (this.vis?.all && (b.hitch || lost > 0.08)) { this.slowAll = true; return; }      // zoomed in: back to the lists, before anything that would stay after zooming out
     this.hitches.push(!!b.hitch); if (this.hitches.length > HITCH_WINDOW) this.hitches.shift();
     const rate = 1000 / interval, cap = rate > 66 ? 60 : rate > 33 ? 30 : 0;
     if (cap && !this.fpsFixed && this.hitches.filter(Boolean).length >= HITCH_SECONDS) {

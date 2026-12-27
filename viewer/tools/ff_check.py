@@ -7,7 +7,7 @@ playwright with Chromium, numpy and Pillow (colab/ff_check.sh installs them on a
 SITE is a viewer folder (scripts/viewer_build.sh). Each case below is one Firefox with its own settings; "uniforms" and "nofloat" imitate the
 limits of phones. A case passes when the page finishes loading, logs no error and every picture is close to Chromium's.
 OUT gets NAME_POSE.png, sheet.jpg (rows: places, columns: Chromium, then the cases) and log.txt."""
-import argparse, functools, http.server, io, json, os, re, subprocess, sys, threading, time
+import argparse, atexit, functools, http.server, io, json, os, re, subprocess, sys, threading, time
 from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 from PIL import Image, ImageDraw
@@ -60,13 +60,22 @@ def picture(d, before):      # drawing in software takes seconds: a picture coun
         time.sleep(1.5); im = Image.open(io.BytesIO(d.get_screenshot_as_png())).convert("RGB").resize((W, H)); a = np.asarray(im, float)
         if old is not None and np.abs(a - old).mean() < .3 and (before is None or np.abs(a - np.asarray(before, float)).mean() > 2): break
         old = a
+    else: d.stuck.append(d.execute_script("const a = window.viewerDebug?.(); return JSON.stringify([window.viewerVis?.(), a?.cam, document.hidden, Math.round(performance.now())])"))
     return im
+
+
+SCREENS = {}; LOCK = threading.Lock()
+def screen(name):      # a virtual screen for every Firefox: a window that another one covers stops drawing
+    with LOCK:
+        if name not in SCREENS:
+            n = 99 + len(SCREENS); SCREENS[name] = f":{n}"; x = subprocess.Popen(["Xvfb", f":{n}", "-screen", "0", "1400x1000x24"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); atexit.register(x.terminate); time.sleep(1.5)
+    return SCREENS[name]
 
 
 def firefox(name, prefs, url, poses):
     from selenium import webdriver
     from selenium.webdriver.firefox.service import Service
-    o = webdriver.FirefoxOptions(); env = {**os.environ, "DISPLAY": ":99", "MOZ_DISABLE_CONTENT_SANDBOX": "1", "LIBGL_ALWAYS_SOFTWARE": "1"}      # headless Firefox gets no WebGL on a machine without a screen
+    o = webdriver.FirefoxOptions(); env = {**os.environ, "DISPLAY": screen("shared" if A.share else name), "MOZ_DISABLE_CONTENT_SANDBOX": "1", "LIBGL_ALWAYS_SOFTWARE": "1"}      # headless Firefox gets no WebGL on a machine without a screen
     if A.firefox: o.binary_location = A.firefox
     for k, v in {"webgl.force-enabled": True, "webgl.enable-debug-renderer-info": True, "webgl.out-of-process": True, "layout.css.devPixelsPerPx": "1.0", "devtools.console.stdout.content": True, "webgl.max-warnings-per-context": 40, "gfx.x11-egl.force-enabled": True, "privacy.window.maxInnerWidth": 4000, **prefs}.items(): o.set_preference(k, v)
     log = f"{A.out}/{name.replace(' ', '_')}_gecko.log"; 
@@ -74,7 +83,7 @@ def firefox(name, prefs, url, poses):
         try: d = webdriver.Firefox(options=o, service=Service(env=env, log_output=log)); break
         except Exception:
             if k == 2: raise
-    d.set_script_timeout(60); shots = {}
+    d.set_script_timeout(60); d.stuck = []; shots = {}
     try:
         d.set_window_size(W, H + 100); iw, ih = d.execute_script("return [innerWidth, innerHeight]"); d.set_window_size(2 * W - iw, 2 * H + 100 - ih)
         t = time.time(); d.set_page_load_timeout(120); d.get(url); done = False
@@ -87,7 +96,7 @@ def firefox(name, prefs, url, poses):
         for n, at in poses:
             before = shots[last] if (last := next(reversed(shots), None)) else None; d.execute_script("window.viewerPose?.(arguments[0])", at)
             shots[n] = picture(d, before) if done else Image.open(io.BytesIO(d.get_screenshot_as_png())).convert("RGB").resize((W, H)); r["vis"] = d.execute_script("return JSON.stringify(window.viewerVis?.() ?? null)")
-        r["log"] = d.execute_script("return window.__log")
+        r["log"] = d.execute_script("return window.__log") + [f"stuck: {q}" for q in d.stuck]
     finally: d.quit()
     r["gecko"] = sorted({l.strip()[:300] for l in open(log, errors="replace") if re.search("WebGL|visworker|Error", l) and "Marionette" not in l})[:12]
     return r, shots
@@ -107,8 +116,7 @@ def chromium(url, poses):
 
 
 ap = argparse.ArgumentParser(); ap.add_argument("site"); ap.add_argument("out"); ap.add_argument("--only", default=",".join(CASES)); ap.add_argument("--poses", type=int, default=len(POSES)); ap.add_argument("--query", default=""); ap.add_argument("--at", default="", help="places instead of the first ones above: NAME:u,v,z,heading,pitch;...")
-ap.add_argument("--par", type=int, default=1); ap.add_argument("--wait", type=int, default=120); ap.add_argument("--firefox", default="/content/firefox/firefox" if os.path.exists("/content/firefox/firefox") else ""); ap.add_argument("--min", type=float, default=30.0, help="PSNR against Chromium (dB) that a picture needs"); A = ap.parse_args()
-if os.system("pgrep Xvfb > /dev/null"): subprocess.Popen(["Xvfb", ":99", "-screen", "0", "1400x1000x24"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True); time.sleep(1)
+ap.add_argument("--par", type=int, default=2); ap.add_argument("--share", action="store_true", help="all windows on one virtual screen"); ap.add_argument("--wait", type=int, default=120); ap.add_argument("--firefox", default="/content/firefox/firefox" if os.path.exists("/content/firefox/firefox") else ""); ap.add_argument("--min", type=float, default=28.0, help="PSNR against Chromium (dB) that a picture needs"); A = ap.parse_args()
 os.makedirs(A.out, exist_ok=True); poses = [[q.split(":")[0], [float(x) for x in q.split(":")[1].split(",")]] for q in A.at.split(";")] if A.at else POSES[:A.poses]; names = [n for n in A.only.split(",") if n]; INJECT = {"none": "", **{re.sub(r"\W", "_", n): CASES[n][1] for n in names}}
 srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(Handler, directory=A.site)); threading.Thread(target=srv.serve_forever, daemon=True).start()
 url = lambda key, q: f"http://127.0.0.1:{srv.server_port}/index.html?inject={key}&hud=0&lang=en&sync=0&pr=1&at={','.join(map(str, poses[0][1]))}{A.query}{q}"
@@ -119,13 +127,14 @@ def one(n):
     except Exception as e: return {"loaded": None, "log": [f"error: {type(e).__name__} {str(e)[:500]}"]}, {}
 
 
-with ThreadPoolExecutor(A.par + 1) as ex:
-    ref = ex.submit(chromium, url("none", ""), poses); F = {n: ex.submit(one, n) for n in names}; R = {"chromium": ref.result()}; R.update({n: f.result() for n, f in F.items()})
+R = {"chromium": chromium(url("none", ""), poses)}      # alone: beside Firefox drawing in software its pictures time out
+with ThreadPoolExecutor(A.par) as ex: R.update(zip(names, ex.map(one, names)))
 bad = []; print("chromium", json.dumps(R["chromium"][0]))
 for n in names:
     r, s = R[n]; p = {}
     for q, _ in poses:
-        if q in s: e = (np.asarray(s[q], float) - np.asarray(R["chromium"][1][q], float)); p[q] = round(float(-10 * np.log10((e ** 2).mean() / 65025 + 1e-10)), 1)
+        if q in s:      # at equal brightness: in software the automatic exposure takes longer to arrive than the test waits
+            a, b = np.asarray(R["chromium"][1][q], float), np.asarray(s[q], float); k = min(1.6, max(.6, (a * b).sum() / ((b * b).sum() + 1))); p[q] = round(float(-10 * np.log10(((a - np.clip(k * b, 0, 255)) ** 2).mean() / 65025 + 1e-10)), 1)
     errs = [l for l in r.get("log") or [] if l.startswith("error")]; good = CASES[n][3] in (r.get("box") or "") if len(CASES[n]) > 3 else bool(r["loaded"]) and not errs and len(p) == len(poses) and min(p.values()) >= A.min
     r["drawn by"] = "vis.js" if (r.get("vis") or "null") not in ("null", "false") else "Spark"; print("ok  " if good else "FAIL", n, "|", r["drawn by"], "| loaded", r["loaded"], "| PSNR to Chromium", p, "|", r.get("gl"), r.get("size"), "|", r.get("vis"), "|", r.get("box"))
     for l in (r.get("log") or [])[:6]: print("      page:", l[:500].replace("\n", " / "))

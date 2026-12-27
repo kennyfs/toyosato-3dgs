@@ -201,20 +201,20 @@
 <script type="module">
 import * as THREE from "three";
 import { SparkRenderer, SplatMesh } from "@sparkjsdev/spark";
-import { Joysticks, shouldShowJoysticks } from "./joystick.js?v=12270900";
-import { FlyControls, forControl } from "./fly.js?v=12270900";
-import { LANGS, STR, applySite, pickLang, saveLang } from "./i18n.js?v=12270900";
-import { Frames, QUALITIES, saveQuality } from "./frames.js?v=12270900";
-import { Perf } from "./perf.js?v=12270900";
-import { loadCollider } from "./collide.js?v=12270900";
-import { TabSync } from "./sync.js?v=12270900";
-import { Align } from "./align.js?v=12270900";
+import { Joysticks, shouldShowJoysticks } from "./joystick.js?v=12271000";
+import { FlyControls, forControl } from "./fly.js?v=12271000";
+import { LANGS, STR, applySite, pickLang, saveLang } from "./i18n.js?v=12271000";
+import { Frames, QUALITIES, saveQuality } from "./frames.js?v=12271000";
+import { Perf } from "./perf.js?v=12271000";
+import { loadCollider } from "./collide.js?v=12271000";
+import { TabSync } from "./sync.js?v=12271000";
+import { Align } from "./align.js?v=12271000";
 // cellNow, aeS, curveC and curveG are for the test hook that colab/cells_check.py puts in front of "const clock".
-import { cellNow, lockedCell, away, lockCell, aeS, curveC, curveG, setupCells, startScene, locate, inView, stepCells, autoExposure, drawTarget, finishFrame } from "./cells.js?v=12270900";
-import { installWorkers, limitSh, lodOf, uploadOne, freeCopies, dropTree, initTree } from "./memory.js?v=12270900";
-import { Vis, canVis } from "./vis.js?v=12270900";
-import { $, Help, Panel, fillSlider, icon, segmented, setupFocus, store } from "./ui.js?v=12270900";
-const BUILD = "12270900"; // shown by ?debug=1, so a cached page cannot pass for a new one: bump it with the ?v= stamps
+import { cellNow, lockedCell, away, lockCell, aeS, curveC, curveG, setupCells, startScene, locate, inView, stepCells, autoExposure, drawTarget, finishFrame } from "./cells.js?v=12271000";
+import { installWorkers, limitSh, lodOf, uploadOne, freeCopies, dropTree, initTree } from "./memory.js?v=12271000";
+import { Vis, canVis } from "./vis.js?v=12271000";
+import { $, Help, Panel, fillSlider, icon, segmented, setupFocus, store } from "./ui.js?v=12271000";
+const BUILD = "12271000"; // shown by ?debug=1, so a cached page cannot pass for a new one: bump it with the ?v= stamps
 
 const params = new URLSearchParams(location.search);
 const off = (k) => params.get(k) === "0"; // ?name=0 switches one of the savings below off, for comparisons (list: README.md)
@@ -644,7 +644,7 @@ async function load(i) {
     cell: q.cell, m: q.m, always: q.always, fade: q.always ? 1 : 0, box: q.min && q.max ? new THREE.Box3(V(q.min), V(q.max)) : null, mesh: null, state: 0, got: 0, tot: 0 })); // state: 0 idle, 1 loading, 2 shown, 3 failed
   $("load").className = ""; $("loadtxt").textContent = L.loadingScene(sceneName(cur)); $("loadmb").textContent = ""; $("bar").firstElementChild.style.width = "0"; placeShown = -2;
   loadingView = true; loadDone = false; settledAt = readySince = 0; lastAdd = performance.now();
-  if (visFor(cur)) try { vis ??= new Vis({ renderer, camera, invalidate: () => frames.invalidate(), sh: SH, slabs: parseInt(params.get("slabs") ?? (touch ? "4" : "8"), 10) || 0, version: "?v=12270900" }); vis.onFail = visFailed; if (vis.failed) throw new Error(vis.failed); vis.open(cur.vis, cur.parts); }
+  if (visFor(cur)) try { vis ??= new Vis({ renderer, camera, invalidate: () => frames.invalidate(), sh: SH, slabs: parseInt(params.get("slabs") ?? (touch ? "4" : "8"), 10) || 0, version: "?v=12271000" }); vis.onFail = visFailed; if (vis.failed) throw new Error(vis.failed); vis.open(cur.vis, cur.parts); }
     catch (e) { vis?.close(); renderer.resetState(); visFailed(e.message); }
   else vis?.close();
   spark.visible = !vis?.on; frames.vis = vis?.on ? vis : null; frames.setQuality(frames.quality);
@@ -660,13 +660,13 @@ async function load(i) {
 }
 window.viewerDebug = (pos, dir) => (pos && (dir ? goto({ pos, dir }) : camera.position.fromArray(pos)), frames.invalidate(), { dir: camera.getWorldDirection(new THREE.Vector3()).toArray(), fov: camera.fov, speed, collision: collider && moveMode !== "fly" ? moveMode : null, budget: BUDGET, lod: (cur && lodFor(cur)) ?? null, cam: camera.position.toArray(), parts: parts.map((p) => ({ url: p.url, state: p.state, n: p.n, d: +partDist(p).toFixed(1) })) }); // for tests (viewer/tools)
 
-window.viewerPose = (q) => { setPose(q); frames.invalidate(); }; window.viewerVis = () => vis?.on && { n: vis.n, idle: vis.idle(), ...vis.stats };      // for tests
+window.viewerPose = (q) => { setPose(q); frames.invalidate(); }; window.viewerHold = (on) => { frames.hold = on; frames.invalidate(); }; window.viewerVis = () => vis?.on && { n: vis.n, idle: vis.idle(), ...vis.stats };      // for tests
 setupCells({ renderer, spark, camera, frames, params, touch });
 for (const [i, m] of metas.entries()) $("scene").add(new Option(sceneName(m), i));
 $("scenerow").hidden = metas.length < 2;
 let edit = null;
 if (EDIT) {
-  const { EditTools } = await import("./edit.js?v=12270900"); $("editslot").hidden = false;
+  const { EditTools } = await import("./edit.js?v=12271000"); $("editslot").hidden = false;
   edit = new EditTools({ slot: $("editslot"), scene, frames, params, pose: () => cur && getPose(), save: () => history.replaceState(null, "", `?${params}`),
     frame: () => { const P = toMerged(cur); return P && P.clone().invert().multiply(new THREE.Matrix4().makeRotationZ(ANG(cur))); } });
 }
