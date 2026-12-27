@@ -1,5 +1,5 @@
 // UI strings: Traditional Chinese (Taiwan), Japanese, English (US). Language: ?lang= > saved choice > browser > English.
-const REPO = "https://github.com/kennyfs/insta360-3dgs-reconstruction";
+const REPO = "https://github.com/kennyfs/toyosato-3dgs";
 
 // Site strings (title, about, scene and cell names per language) come from site.json next to scenes.json
 // (sites/<site>/viewer/site.json in the repo); applySite merges them in.

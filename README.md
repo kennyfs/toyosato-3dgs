@@ -1,8 +1,9 @@
-# insta360-3dgs-reconstruction
+# toyosato-3dgs
 
-People-free 3D Gaussian Splatting walk-throughs of old Japanese school buildings, reconstructed from Insta360 ONE X2
-360° video (raw dual-fisheye `.insv`, no Insta360 SDK) and viewed in the browser with three.js, using
-[Spark](https://sparkjs.dev) or this repo's own renderer. DJI Osmo 360 video (`.OSV`) can be read too.
+People-free 3D Gaussian Splatting walk-throughs of old Japanese school buildings, reconstructed from 360° video and
+viewed in the browser with three.js, using [Spark](https://sparkjs.dev) or this repo's own renderer. The published models
+were filmed with an Insta360 ONE X2 (`.insv`); DJI Osmo 360 (`.OSV`) is supported too. Both are read directly, without the
+vendors' SDKs.
 
 Walk through Toyosato: <https://toyosato-3dgs.pages.dev>
 
