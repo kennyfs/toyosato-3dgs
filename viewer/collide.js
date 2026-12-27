@@ -11,7 +11,7 @@
 // the entrance, 2.0 m none; --voxel-carve filled the upper floor, which a 1.6 m capsule cannot reach up the spiral
 // stair. "flip": true would read a grid mirrored as (-x, -y, z), as PlayCanvas' frame is.
 import * as THREE from "three";
-import { loadVoxelCollision } from "./voxel.js?v=12270100";
+import { loadVoxelCollision } from "./voxel.js?v=12270900";
 
 const RADIUS = 0.2;          // the camera's collision sphere in metres (SuperSplat's fly camera uses the same)
 const TELEPORT_M = 3;        // a jump this long in one tick is a jump to a waypoint or a new start: no sweep

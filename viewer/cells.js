@@ -7,7 +7,7 @@
 //
 // index.html reads cellNow, aeS, curveC and curveG (also its test hook, colab/cells_check.py).
 import * as THREE from "three";
-import { lodOf } from "./memory.js?v=12270100";
+import { lodOf } from "./memory.js?v=12270900";
 
 export let cellNow = -1, lockedCell = -1, away = false, aeS = 0, curveC = null, curveG = 1;
 let aeD = 0;      // the factor that the picture has: aeS, but only changed in steps too small to see (0.05 %), and everywhere at once

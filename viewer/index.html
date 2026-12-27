@@ -201,20 +201,20 @@
 <script type="module">
 import * as THREE from "three";
 import { SparkRenderer, SplatMesh } from "@sparkjsdev/spark";
-import { Joysticks, shouldShowJoysticks } from "./joystick.js?v=12270100";
-import { FlyControls, forControl } from "./fly.js?v=12270100";
-import { LANGS, STR, applySite, pickLang, saveLang } from "./i18n.js?v=12270100";
-import { Frames, QUALITIES, saveQuality } from "./frames.js?v=12270100";
-import { Perf } from "./perf.js?v=12270100";
-import { loadCollider } from "./collide.js?v=12270100";
-import { TabSync } from "./sync.js?v=12270100";
-import { Align } from "./align.js?v=12270100";
+import { Joysticks, shouldShowJoysticks } from "./joystick.js?v=12270900";
+import { FlyControls, forControl } from "./fly.js?v=12270900";
+import { LANGS, STR, applySite, pickLang, saveLang } from "./i18n.js?v=12270900";
+import { Frames, QUALITIES, saveQuality } from "./frames.js?v=12270900";
+import { Perf } from "./perf.js?v=12270900";
+import { loadCollider } from "./collide.js?v=12270900";
+import { TabSync } from "./sync.js?v=12270900";
+import { Align } from "./align.js?v=12270900";
 // cellNow, aeS, curveC and curveG are for the test hook that colab/cells_check.py puts in front of "const clock".
-import { cellNow, lockedCell, away, lockCell, aeS, curveC, curveG, setupCells, startScene, locate, inView, stepCells, autoExposure, drawTarget, finishFrame } from "./cells.js?v=12270100";
-import { installWorkers, limitSh, lodOf, uploadOne, freeCopies, dropTree, initTree } from "./memory.js?v=12270100";
-import { Vis, canVis } from "./vis.js?v=12270100";
-import { $, Help, Panel, fillSlider, icon, segmented, setupFocus, store } from "./ui.js?v=12270100";
-const BUILD = "12270100"; // shown by ?debug=1, so a cached page cannot pass for a new one: bump it with the ?v= stamps
+import { cellNow, lockedCell, away, lockCell, aeS, curveC, curveG, setupCells, startScene, locate, inView, stepCells, autoExposure, drawTarget, finishFrame } from "./cells.js?v=12270900";
+import { installWorkers, limitSh, lodOf, uploadOne, freeCopies, dropTree, initTree } from "./memory.js?v=12270900";
+import { Vis, canVis } from "./vis.js?v=12270900";
+import { $, Help, Panel, fillSlider, icon, segmented, setupFocus, store } from "./ui.js?v=12270900";
+const BUILD = "12270900"; // shown by ?debug=1, so a cached page cannot pass for a new one: bump it with the ?v= stamps
 
 const params = new URLSearchParams(location.search);
 const off = (k) => params.get(k) === "0"; // ?name=0 switches one of the savings below off, for comparisons (list: README.md)
@@ -222,7 +222,10 @@ installWorkers(!off("wfree"));
 // No depth buffer: the sky and the splats neither write nor need depth, so it was only cleared and carried along (33 MB at
 // 4K). ?depth=1 brings it back. ?gpu=high|low asks a laptop with two GPUs for one of them; by default the browser decides.
 const DEPTH = params.get("depth") === "1";
-const renderer = new THREE.WebGLRenderer({ antialias: false, depth: DEPTH, stencil: false, powerPreference: { high: "high-performance", low: "low-power" }[params.get("gpu")] ?? "default" });
+let renderer;
+try { renderer = new THREE.WebGLRenderer({ antialias: false, depth: DEPTH, stencil: false, powerPreference: { high: "high-performance", low: "low-power" }[params.get("gpu")] ?? "default" });
+  if (renderer.capabilities.maxTextureSize < 4096) throw new Error("textures under 4096 pixels"); // Firefox with resistFingerprinting: 2048, too small for either way of drawing
+} catch (e) { const l = pickLang(); document.documentElement.lang = l; $("loadtxt").textContent = STR[l].noGl; $("bar").hidden = $("dock").hidden = true; throw e; }
 renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2)); // until the first frame; frames.js then sets it from the quality preset
 renderer.setSize(innerWidth, innerHeight);
 document.body.appendChild(renderer.domElement);
@@ -484,8 +487,14 @@ const EDIT = params.get("edit") === "1"; // the owner's tools (edit.js)
 const FREE = !off("free"), WARM = !off("warm");
 // Scenes with visibility lists are drawn by vis.js instead of Spark: only the splats that matter from here, all at their original
 // size. ?vis=0 shows them with Spark, as edit=1 does (its box needs Spark's per-splat edits).
-const visFor = (c) => !!c?.vis && !off("vis") && !EDIT && canVis(renderer);
+// Where vis.js cannot work (visFailed), Spark draws them as well, from then on.
+let visBad = false;
+const visFor = (c) => !!c?.vis && !visBad && !off("vis") && !EDIT && canVis(renderer);
 let vis = null;
+function visFailed(why) {
+  if (visBad) return; visBad = true; console.warn(`vis.js does not work here (${why}): Spark draws the scene`);
+  if (vis?.on) setTimeout(() => { pendingPose = getPose(); load(metas.indexOf(cur)); vis.worker.terminate(); }, 0);      // not in the middle of a frame
+}
 const partDist = (p) => (p.box ? p.box.distanceToPoint(camera.position) : 0) + (inView(p) ? 0 : 1e4);
 const loadedSplats = () => parts.reduce((a, p) => a + (p.state === 2 ? p.n : 0), 0);
 function showProgress() {
@@ -635,7 +644,9 @@ async function load(i) {
     cell: q.cell, m: q.m, always: q.always, fade: q.always ? 1 : 0, box: q.min && q.max ? new THREE.Box3(V(q.min), V(q.max)) : null, mesh: null, state: 0, got: 0, tot: 0 })); // state: 0 idle, 1 loading, 2 shown, 3 failed
   $("load").className = ""; $("loadtxt").textContent = L.loadingScene(sceneName(cur)); $("loadmb").textContent = ""; $("bar").firstElementChild.style.width = "0"; placeShown = -2;
   loadingView = true; loadDone = false; settledAt = readySince = 0; lastAdd = performance.now();
-  if (visFor(cur)) { vis ??= new Vis({ renderer, camera, invalidate: () => frames.invalidate(), sh: SH, slabs: parseInt(params.get("slabs") ?? (touch ? "4" : "8"), 10) || 0, version: "?v=12270100" }); vis.open(cur.vis, cur.parts); } else vis?.close();
+  if (visFor(cur)) try { vis ??= new Vis({ renderer, camera, invalidate: () => frames.invalidate(), sh: SH, slabs: parseInt(params.get("slabs") ?? (touch ? "4" : "8"), 10) || 0, version: "?v=12270900" }); vis.onFail = visFailed; if (vis.failed) throw new Error(vis.failed); vis.open(cur.vis, cur.parts); }
+    catch (e) { vis?.close(); renderer.resetState(); visFailed(e.message); }
+  else vis?.close();
   spark.visible = !vis?.on; frames.vis = vis?.on ? vis : null; frames.setQuality(frames.quality);
   const lc = parseInt(params.get("cell") ?? "", 10); showLock(cur.cells && lc >= 0 && lc < (cur.cells.names?.length ?? 1) ? lc : -1); $("celllockrow").hidden = !cur.cells;
   goto(cur.start);
@@ -655,7 +666,7 @@ for (const [i, m] of metas.entries()) $("scene").add(new Option(sceneName(m), i)
 $("scenerow").hidden = metas.length < 2;
 let edit = null;
 if (EDIT) {
-  const { EditTools } = await import("./edit.js?v=12270100"); $("editslot").hidden = false;
+  const { EditTools } = await import("./edit.js?v=12270900"); $("editslot").hidden = false;
   edit = new EditTools({ slot: $("editslot"), scene, frames, params, pose: () => cur && getPose(), save: () => history.replaceState(null, "", `?${params}`),
     frame: () => { const P = toMerged(cur); return P && P.clone().invert().multiply(new THREE.Matrix4().makeRotationZ(ANG(cur))); } });
 }

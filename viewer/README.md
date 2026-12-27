@@ -99,6 +99,11 @@ Measured on a Pixel 10 (power of the chip): battery saver 1.8 W walking at pixel
 | `slabs=N` | front to back in N steps (desktop 8, touch 4); 0: back to front, straight into the picture |
 | `vmove=1|2`, `vstill=1|2` | list level while moving / for the frame that stays: 1 = splats that fill >= 1 px, 2 = >= 3 px |
 
+Where `vis.js` cannot work, the page says so in the console and draws the scene with Spark: a program that does not link, a worker that does not
+start, canvas pixels that the browser randomises (`resistFingerprinting`, Tor, LibreWolf), or a GPU that leaves out every splat without an error.
+Keep large tables out of uniforms: native phone drivers have 256 vectors for a whole shader (Adreno), and others say they have more and read them
+wrongly (PowerVR in Firefox drew nothing). Chrome on the same phone hides both, because it translates WebGL itself.
+
 Tests on a GPU: `colab/vis_check.py` (against Spark), `vis_time.py` (GPU time of single views), `vis_bench.py`, `vis_move.py`.
 In the page: `viewerTime(n, w, h)` gives the milliseconds a frame takes, `viewerPose([u, v, z, heading, pitch])` moves there.
 
@@ -114,3 +119,8 @@ than the canvas and a quarter of its rounding noise; a candidate for phones, to 
 `tools/ui_check.py SITE OUT` checks interface, controls, view cells, picture and memory in Chromium on a machine with a GPU.
 `colab/cells_check.py` checks poses of a scene with view cells; it inserts its hook before the line `const clock = new
 THREE.Clock();`, so that line has to stay unique in `index.html`.
+
+`tools/ff_check.py SITE OUT` (on a Colab VM through `colab/ff_check.sh`) opens the viewer in a real Firefox, also with the limits of phones and in
+private and fingerprint-resisting modes, and compares the pictures with Chromium's. It draws in software, so it says nothing about speed.
+`tools/remote.py` serves the viewer to a browser on another device (a phone, through an SSH tunnel), collects the page's errors here and runs
+JavaScript in it, for browsers without a debugger at hand.

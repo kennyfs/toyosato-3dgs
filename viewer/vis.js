@@ -17,20 +17,23 @@ void main() { gl_Position = vec4(vec2(gl_VertexID == 1 ? 3.0 : -1.0, gl_VertexID
 const FS_PROJECT = (sh) => `#version 300 es
 precision highp float; precision highp int; precision highp sampler2D; precision highp usampler2D;
 #define SH ${sh}
-uniform usampler2D order; uniform sampler2D meansL, meansU, quats, scales, sh0, labels, palette, books;
-uniform mat4 M[${PARTS}]; uniform vec4 lo[${PARTS}], hi[${PARTS}], look[${PARTS}]; uniform ivec4 at[${PARTS}];      // part -> world; bounds; gain, opacity; atlas x, y, palette row, SH bands
+uniform usampler2D order; uniform sampler2D meansL, meansU, quats, scales, sh0, labels, palette, books, table;
 uniform mat4 view; uniform vec4 proj; uniform vec2 size; uniform vec3 eye; uniform int n; uniform float sd, blur, minA;
 layout(location = 0) out uvec4 o0; layout(location = 1) out uvec2 o1;
 const uvec4 NONE = uvec4(0x40000000u, 0x40000000u, 0u, 0u);      // centre at (2, 2), no axes
 ivec4 b4(vec4 v) { return ivec4(v * 255.0 + 0.5); }
 float book(int part, int k, int i) { return texelFetch(books, ivec2(k * 256 + i, part), 0).r; }
+// What belongs to a part, one row each: 0-3 matrix part -> world, 4, 5 bounds, 6 gain and opacity, 7 atlas x, y, palette row, SH bands. A texture,
+// because as uniforms it took 256 vectors, all that many phones have for a whole shader (Adreno 256; WebGL 2 promises 224).
+vec4 tab(int part, int k) { return texelFetch(table, ivec2(k, part), 0); }
 void main() {
   o0 = NONE; o1 = uvec2(0u);
   ivec2 px = ivec2(gl_FragCoord.xy); int i = px.y * ${OW} + px.x; if (i >= n) return;
-  uint e = texelFetch(order, px, 0).r; int p = int(e >> 27), k = int(e & 0x1fffffu); ivec2 t = at[p].xy + ivec2(k & ${COL - 1}, k >> 10);
-  vec4 c0 = texelFetch(sh0, t, 0); float alpha = c0.a * look[p].w * float((e >> 21) & 63u) / 63.0; if (alpha < minA) return;
-  vec3 u = lo[p].xyz + (vec3(b4(texelFetch(meansL, t, 0)).rgb) + 256.0 * vec3(b4(texelFetch(meansU, t, 0)).rgb)) / 65535.0 * (hi[p].xyz - lo[p].xyz);
-  vec3 q3 = sign(u) * (exp(abs(u)) - 1.0), w = (M[p] * vec4(q3, 1.0)).xyz, c = (view * vec4(w, 1.0)).xyz;
+  uint e = texelFetch(order, px, 0).r; int p = int(e >> 27), k = int(e & 0x1fffffu); vec4 look = tab(p, 6); ivec4 at = ivec4(tab(p, 7)); ivec2 t = at.xy + ivec2(k & ${COL - 1}, k >> 10);
+  vec4 c0 = texelFetch(sh0, t, 0); float alpha = c0.a * look.w * float((e >> 21) & 63u) / 63.0; if (alpha < minA) return;
+  mat4 M = mat4(tab(p, 0), tab(p, 1), tab(p, 2), tab(p, 3)); vec3 lo = tab(p, 4).xyz, hi = tab(p, 5).xyz;
+  vec3 u = lo + (vec3(b4(texelFetch(meansL, t, 0)).rgb) + 256.0 * vec3(b4(texelFetch(meansU, t, 0)).rgb)) / 65535.0 * (hi - lo);
+  vec3 q3 = sign(u) * (exp(abs(u)) - 1.0), w = (M * vec4(q3, 1.0)).xyz, c = (view * vec4(w, 1.0)).xyz;
   if (c.z >= -0.02) return;
   vec2 ndc = proj.xy * c.xy / -c.z; if (any(greaterThan(abs(ndc), 1.0 + ${(2 * CAP).toFixed(1)} / size))) return;
   vec4 Q = texelFetch(quats, t, 0); vec3 a = (Q.rgb - 0.5) * 1.41421356; float d = sqrt(max(0.0, 1.0 - dot(a, a))); int big = b4(Q).a - 252;
@@ -39,7 +42,7 @@ void main() {
   mat3 R = mat3(1.0 - 2.0 * (q.z * q.z + q.w * q.w), 2.0 * (q.y * q.z + q.x * q.w), 2.0 * (q.y * q.w - q.x * q.z),
                 2.0 * (q.y * q.z - q.x * q.w), 1.0 - 2.0 * (q.y * q.y + q.w * q.w), 2.0 * (q.z * q.w + q.x * q.y),
                 2.0 * (q.y * q.w + q.x * q.z), 2.0 * (q.z * q.w - q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z));
-  mat3 A = mat3(view) * mat3(M[p]) * R; A[0] *= s.x; A[1] *= s.y; A[2] *= s.z;
+  mat3 A = mat3(view) * mat3(M) * R; A[0] *= s.x; A[1] *= s.y; A[2] *= s.z;
   vec2 f = 0.5 * size * proj.xy / -c.z; vec3 jx = vec3(f.x, 0.0, f.x * c.x / -c.z), jy = vec3(0.0, f.y, f.y * c.y / -c.z);      // pixels per metre
   vec3 X = jx * A, Y = jy * A; float xx = dot(X, X), yy = dot(Y, Y), xy = dot(X, Y), det0 = xx * yy - xy * xy;
   xx += blur; yy += blur; float det = xx * yy - xy * xy; alpha *= sqrt(max(0.0, det0 / det)); if (alpha < minA) return;
@@ -50,10 +53,10 @@ void main() {
   vec2 reach = sqrt(v * v * r1 * r1 + v.yx * v.yx * r2 * r2); if (any(greaterThan(abs(ndc), 1.0 + 2.0 * reach / size))) return;      // left out only when no part of it is in the picture
   ivec3 ci = b4(c0).rgb; vec3 rgb = 0.5 + 0.28209479177387814 * vec3(book(p, 1, ci.x), book(p, 1, ci.y), book(p, 1, ci.z));
 #if SH > 0
-  int bands = min(at[p].w, SH);
+  int bands = min(at.w, SH);
   if (bands > 0) {
-    ivec2 lb = b4(texelFetch(labels, t, 0)).rg; int l = lb.x + 256 * lb.y, K = at[p].w == 3 ? 15 : at[p].w == 2 ? 8 : 3; ivec2 o = ivec2((l & 63) * K, at[p].z + (l >> 6));
-    vec3 D = normalize((w - eye) * mat3(M[p])); float B[15];
+    ivec2 lb = b4(texelFetch(labels, t, 0)).rg; int l = lb.x + 256 * lb.y, K = at.w == 3 ? 15 : at.w == 2 ? 8 : 3; ivec2 o = ivec2((l & 63) * K, at.z + (l >> 6));
+    vec3 D = normalize((w - eye) * mat3(M)); float B[15];
     B[0] = -0.4886025 * D.y; B[1] = 0.4886025 * D.z; B[2] = -0.4886025 * D.x;
     B[3] = 1.0925485 * D.x * D.y; B[4] = -1.0925485 * D.y * D.z; B[5] = 0.3153915 * (3.0 * D.z * D.z - 1.0); B[6] = -1.0925485 * D.x * D.z; B[7] = 0.5462742 * (D.x * D.x - D.y * D.y);
     B[8] = -0.5900436 * D.y * (3.0 * D.x * D.x - D.y * D.y); B[9] = 2.8906114 * D.x * D.y * D.z; B[10] = -0.4570458 * D.y * (5.0 * D.z * D.z - 1.0); B[11] = 0.3731764 * D.z * (5.0 * D.z * D.z - 3.0);
@@ -62,7 +65,7 @@ void main() {
     for (int j = 0; j < m; j++) { ivec3 g = b4(texelFetch(palette, o + ivec2(j, 0), 0)).rgb; rgb += B[j] * vec3(book(p, 2, g.x), book(p, 2, g.y), book(p, 2, g.z)); }
   }
 #endif
-  rgb = max(rgb, 0.0) * look[p].rgb;
+  rgb = max(rgb, 0.0) * look.rgb;
   o0 = uvec4(floatBitsToUint(ndc), packHalf2x16(v * r1), packHalf2x16(vec2(v.y, -v.x) * r2));
   o1 = uvec2(packHalf2x16(rgb.rg), packHalf2x16(vec2(rgb.b, alpha)));
 }`;
@@ -97,7 +100,8 @@ export class Vis {
     this.slabs = slabs;      // front to back in this many steps; 0: back to front, straight into the picture
     Object.assign(this, { renderer, camera, invalidate, sh, gl: renderer.getContext() });
     this.worker = new Worker(new URL(`./visworker.js${version}`, import.meta.url), { type: "module" }); this.worker.onmessage = (e) => this._message(e.data);
-    this.worker.onerror = (e) => console.error("visworker", e.message);
+    this.worker.onerror = (e) => this._fail(`worker: ${e.message}`);
+    this.onFail = null; this.failed = ""; this.proved = false; this.strikes = 0;      // see _prove
     this.on = false; this.sent = 0; this.level = 1; this.max = 3e6; this.sd = Math.sqrt(8); this.n = 0; this.stats = {}; this.w = 1280; this.h = 720;
     this._reset();
   }
@@ -121,13 +125,15 @@ export class Vis {
   }
   look(id, gain, opacity) { const p = this.parts[id]; if (p.gain !== gain || p.opacity !== opacity) { p.gain = gain; p.opacity = opacity; this.invalidate(); } }
   shows(cell) { return this.has.includes(cell); }      // are this cell's splats in the current order?
+  _fail(why) { if (this.failed) return; this.failed = why; this.onFail?.(why); }      // the page then draws the scene with Spark
   idle() { return !this.busy && !this.fresh && !this.stats.fading; }
 
   _message(d) {
     if (d.t === "progress") this.wait.get(d.id)?.onProgress?.(d.got, d.tot);
     else if (d.t === "part") { const w = this.wait.get(d.id); if (!w || !this.on) { for (const b of Object.values(d.bm)) b.close(); return; } this.wait.delete(d.id); this._upload(d); this.asked = ""; w.resolve(d.n); this.invalidate(); }
     else if (d.t === "list") { this.asked = ""; this.invalidate(); }
-    else if (d.t === "failed") { console.error("vis", d.why); if (d.id !== undefined) { this.wait.get(d.id)?.reject(new Error(d.why)); this.wait.delete(d.id); } }
+    else if (d.t === "unfit") this._fail(d.why);
+    else if (d.t === "failed") { console.error("vis", d.why); if (d.id === undefined || d.unfit) this._fail(d.why); if (d.id !== undefined) { this.wait.get(d.id)?.reject(new Error(d.why)); this.wait.delete(d.id); } }
     else if (d.t === "order") { this.busy = false; if (this.fresh) this._back(this.fresh.out); if (this.on) { this.fresh = d; this.stats = { ms: d.ms, n: d.n, level: d.level, fading: d.fading }; if (d.fading) this.asked = "";      // the next order goes on with the fading
        this.onOrder?.(d.ms); this.invalidate(); } else this._back(d.out); }
   }
@@ -136,11 +142,12 @@ export class Vis {
   // ---- textures ----
   _tex(fmt, w, h) { const gl = this.gl, t = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, t); gl.texStorage2D(gl.TEXTURE_2D, 1, fmt, w, h); for (const k of [gl.TEXTURE_MIN_FILTER, gl.TEXTURE_MAG_FILTER]) gl.texParameteri(gl.TEXTURE_2D, k, gl.NEAREST); for (const k of [gl.TEXTURE_WRAP_S, gl.TEXTURE_WRAP_T]) gl.texParameteri(gl.TEXTURE_2D, k, gl.CLAMP_TO_EDGE); return t; }
   _make(h, pal) {
-    const gl = this.gl; this.T = {}; gl.activeTexture(gl.TEXTURE0);
-    for (const k of ["means_l", "means_u", "quats", "scales", "sh0"]) this.T[k] = this._tex(gl.RGBA8, W, h);
-    this.T.shN_labels = this._tex(gl.RGBA8, this.sh ? W : 1, this.sh ? h : 1); this.T.shN_centroids = this._tex(gl.RGBA8, this.sh ? 960 : 1, this.sh ? pal : 1); this.T.books = this._tex(gl.R32F, 768, PARTS);
-    this.fb = gl.createFramebuffer(); this.vao = gl.createVertexArray(); this.rows = 0;
+    const gl = this.gl; this.T = {};      // the programs first: when one of them cannot be made, nothing has been allocated yet
     this.pro ??= this._program(VS_FULL, FS_PROJECT(this.sh)); this.drw ??= this._program(VS_DRAW, FS_DRAW); this.mask ??= this._program(VS_FULL, FS_MASK); this.copy ??= this._program(VS_FULL, FS_COPY);
+    gl.activeTexture(gl.TEXTURE0);
+    for (const k of ["means_l", "means_u", "quats", "scales", "sh0"]) this.T[k] = this._tex(gl.RGBA8, W, h);
+    this.T.shN_labels = this._tex(gl.RGBA8, this.sh ? W : 1, this.sh ? h : 1); this.T.shN_centroids = this._tex(gl.RGBA8, this.sh ? 960 : 1, this.sh ? pal : 1); this.T.books = this._tex(gl.R32F, 768, PARTS); this.T.table = this._tex(gl.RGBA32F, 8, PARTS);
+    this.fb = gl.createFramebuffer(); this.vao = gl.createVertexArray(); this.rows = 0;
     this.renderer.resetState();
   }
   _drop() { const gl = this.gl; for (const t of [...Object.values(this.T ?? {}), this.tOrder, this.t0, this.t1]) if (t) gl.deleteTexture(t); for (const f of [this.fb, this.fbC, this.fbM]) if (f) gl.deleteFramebuffer(f); if (this.rbD) gl.deleteRenderbuffer(this.rbD); if (this.tC) gl.deleteTexture(this.tC); this.fbC = this.fbM = this.rbD = this.tC = null; gl.deleteVertexArray(this.vao); this.T = null; this.tOrder = this.t0 = this.t1 = null; }
@@ -177,7 +184,7 @@ export class Vis {
     const c = this.camera; c.updateMatrixWorld(); const e = c.matrixWorld.elements, P = c.projectionMatrix.elements, vx = 1 / P[0], vy = 1 / P[5], tx = 1.4 * vx, ty = 1.4 * vy, lim = (v, px) => Math.max(1.4, 1 + 2 * CAP / px) * v, lx = lim(vx, this.w), ly = lim(vy, this.h);
     const id = [cells.join(), all, this.level, this.max, tx.toFixed(4), ty.toFixed(4), lx.toFixed(3), ly.toFixed(3), ...[0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14].map((i) => e[i].toFixed(4))].join(); if (id === this.asked) return;
     this.asked = id; this.busy = true; this.sent = performance.now(); const b = new THREE.Vector3(e[12], e[13], e[14]).applyMatrix4(this.toB);
-    this.worker.postMessage({ t: "view", seq: ++this.seq, cells, all, level: this.level, max: this.max, G: this.cfg.G, pos: [e[12], e[13], e[14]], right: [e[0], e[1], e[2]], up: [e[4], e[5], e[6]], fwd: [-e[8], -e[9], -e[10]], tx, ty, vx, vy, lx, ly, b: b.toArray() });
+    this.worker.postMessage({ t: "view", seq: ++this.seq, cells, all, level: this.level, max: this.max, G: this.cfg.G, probe: !this.proved, pos: [e[12], e[13], e[14]], right: [e[0], e[1], e[2]], up: [e[4], e[5], e[6]], fwd: [-e[8], -e[9], -e[10]], tx, ty, vx, vy, lx, ly, b: b.toArray() });
   }
   // Automatic exposure goes on easing for seconds after the camera has stopped, and it only scales every colour by the same factor. The
   // splats in the slab buffer then stay as they are and only the composition is done again (a tenth of a frame's cost or less).
@@ -200,13 +207,22 @@ export class Vis {
     const c = this.camera, P = c.projectionMatrix.elements, { p, u } = this.pro, rows = Math.ceil(this.n / OW), T = this.T;
     gl.bindFramebuffer(gl.FRAMEBUFFER, this.fb); gl.viewport(0, 0, OW, rows); gl.disable(gl.BLEND); gl.disable(gl.DEPTH_TEST); gl.disable(gl.SCISSOR_TEST); gl.disable(gl.CULL_FACE); gl.disable(gl.STENCIL_TEST); gl.colorMask(true, true, true, true); gl.useProgram(p); gl.bindVertexArray(this.vao);
     gl.invalidateFramebuffer(gl.FRAMEBUFFER, [gl.COLOR_ATTACHMENT0, gl.COLOR_ATTACHMENT1]);
-    [["order", this.tOrder], ["meansL", T.means_l], ["meansU", T.means_u], ["quats", T.quats], ["scales", T.scales], ["sh0", T.sh0], ["labels", T.shN_labels], ["palette", T.shN_centroids], ["books", T.books]].forEach(([k, t], i) => { gl.activeTexture(gl.TEXTURE0 + i); gl.bindTexture(gl.TEXTURE_2D, t); if (u[k]) gl.uniform1i(u[k], i); });
-    const M = new Float32Array(16 * PARTS), lo = new Float32Array(4 * PARTS), hi = new Float32Array(4 * PARTS), lk = new Float32Array(4 * PARTS), at = new Int32Array(4 * PARTS);
-    for (const q of this.parts) if (q.ready) { M.set(q.m, 16 * q.id); lo.set(q.lo, 4 * q.id); hi.set(q.hi, 4 * q.id); lk.set([q.gain, q.gain, q.gain, q.opacity], 4 * q.id); at.set([q.x, q.y, q.pal, q.bands], 4 * q.id); }
-    gl.uniformMatrix4fv(u.M, false, M); gl.uniform4fv(u.lo, lo); gl.uniform4fv(u.hi, hi); gl.uniform4fv(u.look, lk); gl.uniform4iv(u.at, at);
+    [["order", this.tOrder], ["meansL", T.means_l], ["meansU", T.means_u], ["quats", T.quats], ["scales", T.scales], ["sh0", T.sh0], ["labels", T.shN_labels], ["palette", T.shN_centroids], ["books", T.books], ["table", T.table]].forEach(([k, t], i) => { gl.activeTexture(gl.TEXTURE0 + i); gl.bindTexture(gl.TEXTURE_2D, t); if (u[k]) gl.uniform1i(u[k], i); });
+    const tab = new Float32Array(32 * PARTS);
+    for (const q of this.parts) if (q.ready) { const o = 32 * q.id; tab.set(q.m, o); tab.set(q.lo, o + 16); tab.set(q.hi, o + 20); tab.set([q.gain, q.gain, q.gain, q.opacity, q.x, q.y, q.pal, q.bands], o + 24); }
+    for (const [k, v] of [[gl.UNPACK_FLIP_Y_WEBGL, false], [gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false], [gl.UNPACK_ALIGNMENT, 4], [gl.UNPACK_ROW_LENGTH, 0]]) gl.pixelStorei(k, v);
+    gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, T.table); gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 8, PARTS, gl.RGBA, gl.FLOAT, tab); gl.bindTexture(gl.TEXTURE_2D, this.tOrder);
     c.updateMatrixWorld(); gl.uniformMatrix4fv(u.view, false, c.matrixWorldInverse.elements); gl.uniform4f(u.proj, P[0], P[5], 0, 0); gl.uniform2f(u.size, w, h); if (u.eye) gl.uniform3f(u.eye, c.matrixWorld.elements[12], c.matrixWorld.elements[13], c.matrixWorld.elements[14]);
     gl.uniform1i(u.n, this.n); gl.uniform1f(u.sd, this.sd); gl.uniform1f(u.blur, 0.3); gl.uniform1f(u.minA, 0.5 / 255);
-    gl.drawArrays(gl.TRIANGLES, 0, 3); this.renderer.resetState();
+    gl.drawArrays(gl.TRIANGLES, 0, 3); if (d?.probe && !this.proved) this._prove(d.probe); this.renderer.resetState();
+  }
+  // A driver can run pass 1 without an error and still leave every splat out (Firefox on a Pixel 10 did, when the parts' table was in uniforms).
+  // So the first orders are checked: of one row of splats, the worker says how many centres are in the view; at least one has to have come through.
+  _prove({ row, inside }) {
+    if (inside < 64) return; const gl = this.gl, a = new Uint32Array(4 * OW);
+    gl.readBuffer(gl.COLOR_ATTACHMENT0); gl.readPixels(0, row, OW, 1, gl.RGBA_INTEGER, gl.UNSIGNED_INT, a);
+    for (let i = 0; i < a.length; i += 4) if (a[i] !== 0x40000000 && (a[i + 2] || a[i + 3])) { this.proved = true; return; }
+    if (++this.strikes >= 3) this._fail("the GPU leaves out every splat"); else { this.asked = ""; this.invalidate(); }      // the camera may have turned away meanwhile: again
   }
   // Pass 2, onto the framebuffer that is bound (after three.js has drawn the sky into it).
   draw(w, h) {

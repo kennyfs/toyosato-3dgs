@@ -27,9 +27,19 @@ function unzip(b) {      // entries of a ZIP without compression, which is what 
 }
 const bitmap = (b) => createImageBitmap(new Blob([b], { type: "image/webp" }), { premultiplyAlpha: "none", colorSpaceConversion: "none" });
 function pixels(bm) { const c = new OffscreenCanvas(bm.width, bm.height), x = c.getContext("2d", { willReadFrequently: true }); x.drawImage(bm, 0, 0); return x.getImageData(0, 0, bm.width, bm.height).data; }
+// A browser that resists fingerprinting (Tor, LibreWolf, Firefox with resistFingerprinting) hands out random values instead of the canvas'
+// pixels: the positions would be noise. Spark decodes the files without a canvas. (Flipped lowest bits here and there do no harm.)
+{ const c = new OffscreenCanvas(32, 32), x = c.getContext("2d", { willReadFrequently: true }), a = x.createImageData(32, 32); let bad = 0;
+  for (let i = 0; i < 4096; i++) a.data[i] = i % 4 === 3 ? 255 : (i * 37) & 255;
+  x.putImageData(a, 0, 0); const b = x.getImageData(0, 0, 32, 32).data; for (let i = 0; i < 4096; i++) if (Math.abs(a.data[i] - b[i]) > 3) bad++;
+  if (bad > 40) postMessage({ t: "unfit", why: "the browser does not give out canvas pixels" }); }
 
 async function loadPart({ id, url, cell, first, m, G }) {
-  const g = gen, z = unzip(await get(url, (got, tot) => postMessage({ t: "progress", id, got, tot }))), meta = JSON.parse(new TextDecoder().decode(z["meta.json"]));
+  const g = gen, file = await get(url, (got, tot) => postMessage({ t: "progress", id, got, tot }));
+  try { await decodePart(g, file, { id, cell, first, m, G }); } catch (e) { throw new Error(`${e}`, { cause: "decode" }); }
+}
+async function decodePart(g, file, { id, cell, first, m, G }) {
+  const z = unzip(file), meta = JSON.parse(new TextDecoder().decode(z["meta.json"]));
   const names = ["means_l", "means_u", "quats", "scales", "sh0", ...(meta.shN ? ["shN_labels", "shN_centroids"] : [])];
   const bm = Object.fromEntries(await Promise.all(names.map(async (k) => [k, await bitmap(z[`${k}.webp`])])));
   if (g !== gen) return;
@@ -157,10 +167,17 @@ function sort(v) {      // v: { cells, pos, fwd, right, up, tx, ty (view with ro
   const rows = Math.max(1, Math.ceil(n / 1024)), size = rows * 1024; let out = pool.pop();
   if (!out || out.length < size) out = new Uint32Array(Math.ceil(size * 1.25 / 1024) * 1024);
   for (let i = 0; i < n; i++) out[count[key(bitsOf[i])]++] = idx[i];
-  postMessage({ t: "order", seq: v.seq, n, level, fading: v.cells.some((c) => cells.get(c)?.fading), cells: v.cells, out, ms: performance.now() - t0 }, [out.buffer]);
+  let probe;      // for vis.js, _prove: the middle row of the order, and how many of its centres are in the view
+  if (v.probe && n >= 1024) {
+    const row = (n >> 10) >> 1, by = new Map(v.cells.flatMap((c) => (cells.get(c)?.parts ?? []).map((p) => [p.id, p]))); let inside = 0;
+    for (let i = row << 10; i < (row + 1) << 10; i++) { const { pos } = by.get(out[i] >>> 27), k = 3 * (out[i] & 0x1fffff), X = pos[k] - cx, Y = pos[k + 1] - cy, Z = pos[k + 2] - cz, F = X * fx + Y * fy + Z * fz;
+      if (F > 0.1 && Math.abs(X * rx + Y * ry + Z * rz) < F * vx && Math.abs(X * ux + Y * uy + Z * uz) < F * vy) inside++; }
+    probe = { row, inside };
+  }
+  postMessage({ t: "order", seq: v.seq, n, level, probe, fading: v.cells.some((c) => cells.get(c)?.fading), cells: v.cells, out, ms: performance.now() - t0 }, [out.buffer]);
 }
 onmessage = ({ data: d }) => {
-  const fail = (e) => postMessage({ t: "failed", id: d.id, cell: d.cell, why: String(e) });
+  const fail = (e) => postMessage({ t: "failed", id: d.id, cell: d.cell, why: String(e), unfit: e?.cause === "decode" });
   if (d.t === "view") sort(d);
   else if (d.t === "back") { if (pool.length < 3) pool.push(d.out); }
   else if (d.t === "part") loadPart(d).catch(fail);
