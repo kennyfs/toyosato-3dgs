@@ -13,27 +13,25 @@
 // not zoom: index.html sets the viewport (user-scalable=no) and touch-action:none, and blocks Safari's gestures.
 import * as THREE from "three";
 
+// Colours come from index.html's tokens; the second values keep the test page (tools/joy.html) usable without them.
 const CSS = `
-.tud { position:fixed; z-index:10; touch-action:none; user-select:none; -webkit-user-select:none; }
-.tud b { position:absolute; width:52px; height:52px; border-radius:14px; background:rgba(22,20,18,.42);
-  border:1px solid rgba(255,255,255,.28); color:rgba(244,241,234,.85); font:22px/52px system-ui,sans-serif; text-align:center;
-  pointer-events:none; transition:background .08s; }
-.tud b.on { background:rgba(244,241,234,.5); color:#161412; }
-.fstick { position:fixed; width:120px; height:120px; margin:-60px 0 0 -60px; border-radius:50%; display:none;
-  background:rgba(22,20,18,.3); border:1px solid rgba(255,255,255,.25); pointer-events:none; z-index:10; }
-.fstick i { position:absolute; left:50%; top:50%; width:52px; height:52px; margin:-26px 0 0 -26px; border-radius:50%;
-  background:rgba(244,241,234,.55); border:1px solid rgba(255,255,255,.5); }
-.tud { right:calc(18px + env(safe-area-inset-right)); bottom:calc(18px + env(safe-area-inset-bottom)); width:60px; height:124px; }
-.tud .u { left:4px; top:0; } .tud .d { left:4px; bottom:0; }
-.tcap { position:absolute; left:0; right:0; top:-20px; text-align:center; font:12px system-ui,sans-serif;
-  color:rgba(244,241,234,.75); pointer-events:none; white-space:nowrap; }
-.tud .tcap { left:-30px; right:-30px; }
-.lookhint { position:fixed; bottom:calc(30px + env(safe-area-inset-bottom)); max-width:45vw;
-  font:13px system-ui,sans-serif; color:rgba(244,241,234,.8); background:rgba(22,20,18,.45); padding:6px 12px;
-  border-radius:14px; pointer-events:none; z-index:10; transition:opacity .8s; white-space:nowrap; }
-.lookhint.l { left:calc(16px + env(safe-area-inset-left)); } .lookhint.r { right:calc(96px + env(safe-area-inset-right)); }
+.tud, .fstick, .lookhint { position:fixed; z-index:10; user-select:none; -webkit-user-select:none; }
+.tud { right:calc(16px + env(safe-area-inset-right)); bottom:calc(16px + env(safe-area-inset-bottom)); width:60px; height:124px; touch-action:none; }
+.tud b { position:absolute; left:0; width:60px; height:60px; box-sizing:border-box; border:1px solid rgba(241,244,236,.3); display:grid; place-items:center;
+  background:rgba(23,35,30,.62); color:var(--ink,#f1f4ec); pointer-events:none; transition:border-radius .25s, background-color .1s; }
+.tud b svg { width:28px; height:28px; fill:none; stroke:currentColor; stroke-width:2.5; stroke-linecap:round; stroke-linejoin:round; }
+.tud .u { top:0; border-radius:30px 30px 8px 8px; } .tud .d { bottom:0; border-radius:8px 8px 30px 30px; }
+.tud b.on { background:var(--accent,#f4d35e); color:#2b2300; border-radius:18px; }
+.fstick { width:120px; height:120px; margin:-60px 0 0 -60px; box-sizing:border-box; border-radius:50%; display:none; pointer-events:none;
+  background:rgba(23,35,30,.45); border:1px solid rgba(241,244,236,.3); }
+.fstick i { position:absolute; left:50%; top:50%; width:52px; height:52px; margin:-26px 0 0 -26px; border-radius:50%; background:var(--accent,#f4d35e); opacity:.9; }
+.lookhint { bottom:calc(32px + env(safe-area-inset-bottom)); box-sizing:border-box; max-width:calc(50vw - 62px); padding:8px 14px; border-radius:20px; pointer-events:none; text-align:center;
+  font:600 14px/20px system-ui,sans-serif; color:var(--ink,#f1f4ec); background:rgba(23,35,30,.78); transition:opacity .6s; }
+.lookhint.l { left:calc(16px + env(safe-area-inset-left)); } .lookhint.r { right:calc(92px + env(safe-area-inset-right)); }
 .lookhint.gone { opacity:0; }
+@media (prefers-reduced-motion: reduce) { .tud b, .lookhint { transition:none; } }
 `;
+const arrow = (d) => `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="${d}"/></svg>`;
 const PINCH_MS = 250;   // two touches starting this close together are a pinch
 const R = 50;           // stick knob travel radius, px
 const LOOK_DEG_PER_PX = 0.22;
@@ -57,7 +55,7 @@ export function shouldShowJoysticks() {
 }
 
 export class Joysticks {
-  constructor({ canvas, getSpeed, labels = ["移動", "轉向"], onZoom, onZoomReset } = {}) {
+  constructor({ canvas, getSpeed, labels = ["移動", "轉向"], hints = true, onZoom, onZoomReset } = {}) {
     const style = document.createElement("style");
     style.textContent = CSS;
     document.head.appendChild(style);
@@ -67,10 +65,10 @@ export class Joysticks {
     this.knob = this.stickEl.querySelector("i");
     this.ud = document.createElement("div");
     this.ud.className = "tud";
-    this.ud.innerHTML = '<span class="tcap">⇅</span><b class="u">⤒</b><b class="d">⤓</b>';
+    this.ud.innerHTML = `<b class="u">${arrow("M12 19V5M5.5 11.5 12 5l6.5 6.5")}</b><b class="d">${arrow("M12 5v14M5.5 12.5 12 19l6.5-6.5")}</b>`;
     this.hints = [document.createElement("div"), document.createElement("div")];
     this.hints[0].className = "lookhint l"; this.hints[1].className = "lookhint r";
-    document.body.append(this.stickEl, this.ud, ...this.hints);
+    document.body.append(this.stickEl, this.ud, ...(hints ? this.hints : []));   // labels of the two halves until the first touch
     this.setLabels(...labels);
     this.getSpeed = getSpeed ?? (() => 1.5);
     this.move = { x: 0, y: 0, z: 0 };   // right, forward, up in [-1, 1]
@@ -81,15 +79,15 @@ export class Joysticks {
     this.zoom = 1;                       // set by the page: >1 when zoomed in, so a drag turns proportionally slower
     this.onZoom = onZoom; this.onZoomReset = onZoomReset;
     this._e = new THREE.Euler(0, 0, 0, "YXZ");
-    this._f = new THREE.Vector3();
     this._r = new THREE.Vector3();
+    this._right = new THREE.Vector3();
     this._up = new THREE.Vector3(0, 1, 0);
     this._bindUd(); this._bindCanvas(canvas);
   }
 
   setLabels(move, look) {
-    this.hints[0].textContent = `◀ ${move}`;
-    this.hints[1].textContent = `${look} ▶`;
+    this.hints[0].textContent = move;
+    this.hints[1].textContent = look;
   }
 
   get active() { return this.udPtrs.size > 0 || this.look.size > 0; }
@@ -193,13 +191,12 @@ export class Joysticks {
       camera.quaternion.setFromEuler(e);
       this.yaw = this.pitch = 0;
     }
-    camera.getWorldDirection(this._f);
     const x = shape(this.move.x), y = shape(this.move.y), z = this.move.z;
     if (x || y || z) {
-      const v = this.getSpeed() * dt, h = this._r.copy(this._f).setY(0);
+      const v = this.getSpeed() * dt, h = camera.getWorldDirection(this._r).setY(0);
       if (h.lengthSq() < 1e-8) h.set(0, 0, -1).applyQuaternion(camera.quaternion).setY(0);
       h.normalize();                                            // horizontal forward
-      const right = new THREE.Vector3().crossVectors(h, this._up);
+      const right = this._right.crossVectors(h, this._up);
       camera.position.addScaledVector(h, y * v).addScaledVector(right, x * v).addScaledVector(this._up, z * v);
     }
   }

@@ -10,6 +10,7 @@ const p = await b.newPage({ viewport: { width: 1280, height: 720 } });
 p.on("console", (m) => { if (["error", "warning"].includes(m.type())) console.log("[console." + m.type() + "]", m.text().slice(0, 300)); });
 p.on("pageerror", (e) => console.log("[pageerror]", String(e).slice(0, 300)));
 p.on("requestfailed", (r) => console.log("[requestfailed]", r.url()));
+await p.addInitScript(() => { try { localStorage.setItem("help", "1"); } catch { /* no storage */ } }); // not the first visit: no help dialog
 await p.goto(url, { waitUntil: "load" });
 await p.waitForTimeout(+wait);
 for (const k of keys) { await p.keyboard.press(k); await p.waitForTimeout(4000); }

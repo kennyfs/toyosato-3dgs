@@ -5,33 +5,157 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
 <title>3D Gaussian Splatting</title>
 <style>
-  :root { --ink:#f4f1ea; --muted:#b9b3a6; --panel:rgba(22,20,18,.78); --line:rgba(255,255,255,.14); --accent:#e0a64a; }
-  html,body { margin:0; height:100%; background:#111; color:var(--ink); font:14px/1.45 system-ui,"Noto Sans TC",sans-serif; overflow:hidden; }
+  /* A school blackboard: dark green board, chalk text, one yellow chalk for what is active. Surfaces are solid, so the
+     text stays readable over a white wall and over a dark corridor alike, and nothing over the canvas has to be blurred
+     or blended again on every frame. Shapes and motion follow Material 3 Expressive. */
+  :root {
+    --board:#17231e; --board-2:#22332b; --board-3:#30463c; --board-4:#3e594c; --ink:#f1f4ec; --muted:#b9c7bd; --accent:#f4d35e; --on-accent:#2b2300;
+    --line:rgba(241,244,236,.18); --shadow:0 2px 6px rgba(0,0,0,.3), 0 10px 28px rgba(0,0,0,.28);
+    --spring:cubic-bezier(.3,1.25,.4,1); --spring-fast:cubic-bezier(.3,1.6,.5,1); --out:cubic-bezier(.3,0,.8,.15);
+    --sat:env(safe-area-inset-top); --sar:env(safe-area-inset-right); --sab:env(safe-area-inset-bottom); --sal:env(safe-area-inset-left);
+    color-scheme:dark;
+  }
+  @supports (transition-timing-function:linear(0,1)) {
+    :root { /* springs: damping .8 / stiffness 380 over .45 s, and .6 / 800 over .35 s */
+      --spring:linear(0,.076,.239,.424,.594,.733,.839,.913,.961,.991,1.007,1.014,1.015,1.014,1.011,1.009,1.006,1.004,1.002,1.001,1);
+      --spring-fast:linear(0,.099,.317,.561,.775,.934,1.034,1.083,1.095,1.084,1.063,1.04,1.02,1.005,.996,.992,.991,.992,.994,.996,1); }
+  }
+  html,body { margin:0; height:100%; background:#0d1411; color:var(--ink); overflow:hidden; touch-action:none; overscroll-behavior:none;
+    -webkit-user-select:none; user-select:none; -webkit-touch-callout:none; -webkit-tap-highlight-color:transparent; -webkit-text-size-adjust:100%; }
+  body { font:500 15px/22px system-ui,"PingFang TC","Microsoft JhengHei UI","Noto Sans TC",sans-serif; }
+  :lang(ja) body { font-family:system-ui,"Hiragino Sans","Yu Gothic UI","Noto Sans JP",sans-serif; }
+  :lang(en) body { font-family:system-ui,sans-serif; }
   canvas { display:block; touch-action:none; }
-  html,body { touch-action:none; overscroll-behavior:none; -webkit-user-select:none; user-select:none; -webkit-touch-callout:none; }
-  #hud { position:fixed; left:12px; top:12px; max-width:min(360px,calc(100vw - 24px)); background:var(--panel); border:1px solid var(--line);
-         border-radius:10px; padding:10px 12px; backdrop-filter:blur(6px); }
-  #hud h1 { font-size:15px; margin:0 0 6px; font-weight:600; letter-spacing:.02em; }
-  #hud .row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin:6px 0; }
-  #hud .row[hidden] { display:none; }
-  #hud select, #hud button { background:#2a2723; color:var(--ink); border:1px solid var(--line); border-radius:6px; padding:4px 8px; font:inherit; cursor:pointer; }
-  #hud button:hover { border-color:var(--accent); }
-  #hud input[type=range] { width:110px; accent-color:var(--accent); }
-  #stat { color:var(--muted); font-variant-numeric:tabular-nums; font-size:12px; }
-  #help { color:var(--muted); font-size:12px; margin-top:6px; }
-  #help kbd { background:#2a2723; border:1px solid var(--line); border-bottom-width:2px; border-radius:4px; padding:0 4px; font:11px ui-monospace,monospace; color:var(--ink); }
-  #about { color:var(--muted); font-size:12px; margin-top:8px; padding-top:8px; border-top:1px solid var(--line); }
-  #about a { color:var(--accent); }
-  #load { position:fixed; inset:0; display:grid; place-items:center; pointer-events:none; }
-  #load .box { background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:14px 18px; min-width:220px; text-align:center; }
-  #bar { height:4px; background:#2a2723; border-radius:2px; margin-top:8px; overflow:hidden; }
-  #bar i { display:block; height:100%; width:0; background:var(--accent); transition:width .2s; }
-  #toggle { position:fixed; right:12px; top:12px; background:var(--panel); color:var(--ink); border:1px solid var(--line); border-radius:8px;
-            width:40px; height:40px; font-size:18px; cursor:pointer; z-index:11; }
-  #lockhint { position:fixed; left:50%; bottom:22px; transform:translateX(-50%); background:var(--panel); border:1px solid var(--line);
-              border-radius:999px; padding:6px 14px; font-size:13px; color:var(--muted); pointer-events:none; }
-  #lockhint kbd { background:#2a2723; border:1px solid var(--line); border-bottom-width:2px; border-radius:4px; padding:0 4px; font:11px ui-monospace,monospace; color:var(--ink); }
-  .hidden { display:none !important; }
+  [hidden], .hidden { display:none !important; }
+  svg { width:24px; height:24px; fill:none; stroke:currentColor; stroke-width:2.2; stroke-linecap:round; stroke-linejoin:round; flex:none; }
+  button, select, input { font:inherit; color:inherit; margin:0; }
+  button { border:0; background:none; padding:0; cursor:pointer; }
+  :focus-visible { outline:3px solid var(--ink); outline-offset:2px; }
+
+  .icon { width:48px; height:48px; border-radius:24px; display:grid; place-items:center; flex:none; transition:border-radius .35s var(--spring-fast), background-color .15s; }
+  .icon:active { border-radius:14px; background-color:var(--board-4); }
+
+  /* on the picture */
+  #dock { position:fixed; z-index:11; top:calc(12px + var(--sat)); right:calc(12px + var(--sar)); display:flex; gap:4px; transition:opacity .2s, transform .35s var(--spring); }
+  #dock .icon { background-color:var(--board); box-shadow:var(--shadow), 0 0 0 1px var(--line); }
+  #dock .icon:first-child { border-radius:24px 10px 10px 24px; } #dock .icon:last-child { border-radius:10px 24px 24px 10px; }
+  #dock .icon:active { border-radius:14px; background-color:var(--board-4); }
+  #status { position:fixed; z-index:5; top:calc(12px + var(--sat)); left:calc(12px + var(--sal)); pointer-events:none; }
+  #place { display:flex; align-items:center; gap:6px; height:40px; padding:0 16px 0 10px; border-radius:20px; background:var(--board); box-shadow:var(--shadow), 0 0 0 1px var(--line); font-weight:700; }
+  #place svg { width:20px; height:20px; color:var(--accent); }
+  #lockhint { position:fixed; z-index:9; left:50%; bottom:calc(24px + var(--sab)); transform:translateX(-50%); padding:11px 22px; border-radius:24px; white-space:nowrap;
+    background:var(--board); box-shadow:var(--shadow), 0 0 0 1px var(--line); font-weight:700; pointer-events:none; }
+
+  /* menu: a panel in the corner of its button on a desktop, a bottom sheet on a phone (.sheet) */
+  #hud { position:fixed; z-index:21; display:flex; flex-direction:column; background:var(--board); box-shadow:var(--shadow), 0 0 0 1px var(--line); visibility:hidden; }
+  #hud.open { visibility:visible; }
+  :root:not(.sheet) #hud { top:12px; right:12px; width:360px; max-height:calc(100vh - 24px); max-height:calc(100dvh - 24px); border-radius:28px;
+    transform-origin:calc(100% - 28px) 28px; transform:scale(.7); opacity:0; transition:transform .2s var(--out), opacity .15s, visibility 0s .2s; }
+  :root:not(.sheet) #hud.open { transform:none; opacity:1; transition:transform .45s var(--spring), opacity .15s; }
+  :root:not(.sheet) #hud.open ~ #dock { opacity:0; pointer-events:none; }
+  .sheet #hud { left:0; right:0; bottom:0; margin:0 auto; max-width:640px; max-height:80vh; max-height:min(80dvh, calc(100dvh - 64px)); border-radius:28px 28px 0 0;
+    transform:translateY(calc(100% + 24px)); transition:transform .25s var(--out), visibility 0s .25s; }
+  .sheet #hud.open { transform:none; transition:transform .45s var(--spring); }
+  .sheet #hud.drag { transition:none; }
+  .sheet #hud::after { content:""; position:absolute; top:calc(100% - 1px); left:0; right:0; height:120px; background:inherit; } /* the spring lifts it a little above its place */
+  #scrim { position:fixed; inset:0; z-index:20; background:rgba(0,0,0,.4); opacity:0; visibility:hidden; touch-action:none; transition:opacity .25s, visibility 0s .25s; }
+  #scrim.open { opacity:1; visibility:visible; transition:opacity .25s; } #scrim.drag { transition:none; }
+  #hudhead { position:relative; display:flex; align-items:flex-start; gap:0; padding:16px 8px 8px 24px; touch-action:none; }
+  .sheet #hudhead { padding-top:28px; cursor:grab; }
+  #grip { display:none; } .sheet #grip { display:block; position:absolute; top:12px; left:50%; width:40px; height:5px; margin-left:-20px; border-radius:3px; background:var(--muted); }
+  #hudhead > div { flex:1; min-width:0; padding-top:4px; }
+  h1 { margin:0; font-size:21px; line-height:28px; font-weight:800; text-wrap:balance; } #subtitle { margin:2px 0 0; color:var(--muted); font-size:13px; line-height:18px; }
+  #hudbody { flex:1; min-height:0; overflow-y:auto; overscroll-behavior:contain; touch-action:pan-y; padding:8px 24px calc(20px + var(--sab)); display:grid; gap:18px; align-content:start;
+    scrollbar-width:thin; scrollbar-color:var(--board-4) transparent; }
+  #hudbody > * { min-width:0; }
+  @media (min-width:600px) { .sheet #hudbody { grid-template-columns:1fr 1fr; gap:18px 28px; } .sheet .wide { grid-column:1 / -1; } }
+  .cap { display:flex; justify-content:space-between; align-items:baseline; margin-bottom:8px; color:var(--muted); font-size:14px; line-height:20px; font-weight:600; }
+  .cap output { color:var(--ink); font-size:16px; font-weight:800; font-variant-numeric:tabular-nums; }
+
+  .field { position:relative; display:block; }
+  .field > span { position:absolute; left:18px; top:9px; color:var(--muted); font-size:12px; line-height:16px; font-weight:600; pointer-events:none; }
+  .field select { -webkit-appearance:none; appearance:none; box-sizing:border-box; width:100%; height:60px; padding:22px 48px 0 18px; border:0; border-radius:18px; background:var(--board-2); font-size:16px; font-weight:700;
+    text-overflow:ellipsis; cursor:pointer; transition:border-radius .35s var(--spring-fast), background-color .15s; }
+  .field select:focus { border-radius:30px; }
+  .field option { background:var(--board-2); color:var(--ink); }
+  .field svg { position:absolute; right:16px; top:18px; pointer-events:none; }
+
+  /* connected buttons: the pressed one grows, the chosen one turns round and yellow */
+  .group { display:flex; gap:3px; }
+  .group > * { flex:1 1 0; min-width:0; height:52px; display:grid; place-items:center; background:var(--board-3); border-radius:10px; font-weight:700;
+    transition:flex-grow .35s var(--spring-fast), border-radius .35s var(--spring-fast), background-color .15s; }
+  .group > :first-child { border-top-left-radius:26px; border-bottom-left-radius:26px; } .group > :last-child { border-top-right-radius:26px; border-bottom-right-radius:26px; }
+  :root:not(.sheet) .group > * { height:44px; } :root:not(.sheet) #hudbody { gap:14px; } :root:not(.sheet) .cap { margin-bottom:6px; }
+  .group > :active { flex-grow:1.25; border-radius:18px; background:var(--board-4); }
+  .seg > label { position:relative; background:none !important; cursor:pointer; }
+  .seg input { position:absolute; inset:0; opacity:0; cursor:pointer; }
+  .seg span { position:absolute; inset:0; display:grid; place-items:center; padding:0 6px; border-radius:inherit; background:var(--board-3); text-align:center; line-height:18px; pointer-events:none;
+    transition:border-radius .35s var(--spring-fast), background-color .15s; }
+  .seg label:active span { background:var(--board-4); }
+  .seg input:checked + span { background:var(--accent); color:var(--on-accent); border-radius:26px; }
+  .seg input:focus-visible + span { outline:3px solid var(--ink); outline-offset:2px; }
+
+  input[type=range] { -webkit-appearance:none; appearance:none; display:block; width:100%; height:44px; background:none; cursor:pointer; --x:calc(2px + (100% - 4px) * var(--p, 0));
+    --track:linear-gradient(90deg, var(--accent) calc(var(--x) - 7px), transparent 0 calc(var(--x) + 7px), var(--board-3) 0); }
+  input[type=range]::-webkit-slider-runnable-track { height:16px; border-radius:8px; background:var(--track); }
+  input[type=range]::-webkit-slider-thumb { -webkit-appearance:none; width:4px; height:40px; margin-top:-12px; border-radius:2px; background:var(--accent); }
+  input[type=range]::-moz-range-track { height:16px; border-radius:8px; background:var(--track); }
+  input[type=range]::-moz-range-thumb { width:4px; height:40px; border:0; border-radius:2px; background:var(--accent); }
+  #speed { margin-top:-6px; }
+
+  .switch { display:flex; align-items:center; justify-content:space-between; min-height:48px; font-weight:700; cursor:pointer; }
+  .switch input { -webkit-appearance:none; appearance:none; position:relative; box-sizing:border-box; width:56px; height:34px; border:2px solid var(--muted); border-radius:17px; background:var(--board-2); cursor:pointer; transition:background-color .15s, border-color .15s; }
+  .switch input::before { content:""; position:absolute; left:3px; top:3px; width:24px; height:24px; border-radius:12px; background:var(--muted); transform:scale(.7); transition:transform .35s var(--spring-fast), background-color .15s; }
+  .switch input:checked { background:var(--accent); border-color:var(--accent); } .switch input:checked::before { transform:translateX(22px); background:var(--on-accent); }
+
+  #about, #stat { margin:0; color:var(--muted); font-size:13px; line-height:20px; user-select:text; -webkit-user-select:text; font-variant-numeric:tabular-nums; } #stat { margin-top:4px; }
+  a { color:var(--accent); text-underline-offset:3px; }
+  #align button { background:var(--board-3); border-radius:10px; padding:4px 10px; } #align input[type=number], #align select { background:var(--board-2); border-radius:6px; }
+
+  /* loading: a card in the middle until the view is complete, then a small one in the corner for the rest of the site */
+  #load { position:fixed; inset:0; z-index:8; display:grid; place-items:center; pointer-events:none; }
+  #load .box { box-sizing:border-box; width:min(320px, calc(100vw - 48px)); padding:22px 24px 24px; border-radius:28px; background:var(--board); box-shadow:var(--shadow), 0 0 0 1px var(--line); }
+  #loadtxt { font-size:17px; line-height:24px; font-weight:800; text-wrap:balance; } #loadmb { color:var(--muted); font-size:14px; font-weight:600; font-variant-numeric:tabular-nums; }
+  #bar { display:flex; gap:4px; height:8px; margin-top:14px; } #bar i, #bar b { display:block; border-radius:4px; background:var(--accent); min-width:8px; } #bar i { width:0; transition:width .3s; } #bar b { flex:1; min-width:0; background:var(--board-4); }
+  #load.mini { place-items:start; inset:calc(12px + var(--sat)) auto auto calc(12px + var(--sal)); } .cells #load.mini { top:calc(60px + var(--sat)); }
+  #load.mini .box { width:200px; padding:10px 16px 12px; border-radius:20px; } #load.mini #loadtxt { font-size:13px; line-height:18px; font-weight:700; } #load.mini #loadmb { font-size:12px; line-height:16px; } #load.mini #bar { height:4px; margin-top:6px; }
+
+  /* help */
+  dialog { padding:0; border:0; color:var(--ink); background:var(--board); border-radius:32px; width:min(640px, calc(100vw - 32px)); max-width:none; max-height:calc(100vh - 32px); max-height:calc(100dvh - 32px); overflow:hidden; box-shadow:var(--shadow), 0 0 0 1px var(--line);
+    opacity:0; transform:scale(.85); }
+  @supports (overlay:auto) { dialog { transition:opacity .15s, transform .2s var(--out), overlay .2s allow-discrete, display .2s allow-discrete; } } /* closing: only where the dialog can stay on top meanwhile */
+  dialog[open] { display:flex; flex-direction:column; opacity:1; transform:none; transition:opacity .15s, transform .45s var(--spring); }
+  @starting-style { dialog[open] { opacity:0; transform:scale(.85); } }
+  dialog:focus-visible { outline:none; }
+  dialog::backdrop { background:rgba(0,0,0,.5); }
+  .sheet dialog { margin:auto auto 0; width:100vw; max-width:640px; border-radius:32px 32px 0 0; transform:translateY(60px); } .sheet dialog[open] { transform:none; }
+  @starting-style { .sheet dialog[open] { transform:translateY(60px); } }
+  #helphead { display:flex; align-items:center; padding:16px 12px 8px 28px; } h2 { flex:1; margin:0; font-size:26px; line-height:34px; font-weight:800; }
+  #helpbody { flex:1; min-height:0; overflow-y:auto; overscroll-behavior:contain; touch-action:pan-y; padding:8px 28px 24px; } h3 { margin:0 0 10px; font-size:16px; font-weight:800; }
+  kbd { display:inline-grid; place-items:center; box-sizing:border-box; min-width:30px; height:30px; padding:0 8px; border-radius:9px; background:var(--board-3); box-shadow:inset 0 -2px 0 rgba(0,0,0,.35); font:700 14px/1 system-ui,sans-serif; } kbd + kbd { margin-left:4px; }
+  dl { display:grid; grid-template-columns:auto 1fr; gap:8px 14px; margin:0; align-items:center; } dt { font-weight:700; } dd { margin:0; color:var(--muted); }
+  .fly { display:grid; grid-template-columns:auto 1fr auto; gap:20px; align-items:center; padding:20px; margin-bottom:22px; border-radius:24px; background:var(--board-2); } .fly p { margin:0; color:var(--muted); } .fly b { font-weight:800; color:var(--ink); } .fly p b { display:block; font-size:20px; line-height:28px; }
+  .wasd { display:grid; grid-template-columns:repeat(3,48px); gap:5px; } .wasd kbd { height:48px; margin:0; border-radius:15px; background:var(--accent); color:var(--on-accent); font-size:19px; font-weight:800; } .wasd .w { grid-column:2; } .wasd .w + kbd { grid-column:1; }
+  .lift { display:grid; grid-template-columns:auto auto; gap:8px 12px; align-items:center; } .lift kbd { min-width:92px; height:44px; margin:0; border-radius:14px; background:var(--board-4); }
+  .two { display:grid; grid-template-columns:1fr 1.15fr; gap:22px 28px; }
+  @media (max-width:560px) { .two { grid-template-columns:1fr; } .fly { grid-template-columns:auto 1fr; } .fly { padding:16px; gap:16px; } .lift { grid-column:1 / -1; grid-template-columns:auto 1fr auto 1fr; } .lift kbd { min-width:70px; } }
+  .phone { position:relative; display:grid; grid-template-columns:1fr 1fr; gap:4px; height:184px; margin-bottom:20px; } .phone > div { display:flex; flex-direction:column; align-items:center; justify-content:center; gap:12px; padding-bottom:12px; background:var(--board-2); border-radius:28px 10px 10px 28px; } .phone > div + div { border-radius:10px 28px 28px 10px; }
+  .phone b { font-weight:800; } .phone i { display:grid; place-items:center; } .stick { width:64px; height:64px; border-radius:50%; background:var(--board-3); } .stick::before { content:""; width:28px; height:28px; border-radius:50%; background:var(--accent); transform:translate(8px,-12px); }
+  .turn { height:64px; color:var(--accent); } .turn svg { width:52px; height:52px; stroke-width:1.8; }
+  .lifts { position:absolute; right:12px; bottom:12px; display:flex; align-items:center; gap:3px; } .lifts b { margin-right:7px; color:var(--muted); font-size:13px; } .lifts i { width:32px; height:32px; border-radius:16px 6px 6px 16px; background:var(--board-4); } .lifts i + i { border-radius:6px 16px 16px 6px; } .lifts svg { width:18px; height:18px; stroke-width:3; }
+  #helpgo { flex:none; height:60px; margin:0 24px calc(24px + var(--sab)); border-radius:30px; background:var(--accent); color:var(--on-accent); font-size:18px; font-weight:800; transition:border-radius .35s var(--spring-fast), filter .15s; } #helpgo:active { border-radius:18px; }
+
+  /* only for a real pointer: on a touch screen the last button tapped would keep its hover colour */
+  @media (hover:hover) {
+    .icon:hover:not(:active), #dock .icon:hover:not(:active), .field select:hover { background-color:var(--board-3); }
+    .group > :hover, .seg label:hover input:not(:checked) + span { background:var(--board-4); }
+    #helpgo:hover { filter:brightness(1.07); }
+  }
+
+  /* flying with the mouse locked: nothing here can be clicked, so it leaves the view; Esc brings it back */
+  .locked #dock, .locked #hud { opacity:0 !important; pointer-events:none; transition:opacity .25s !important; }
+  @media (prefers-reduced-motion: reduce) { *, *::before, *::after { transition-duration:.01ms !important; transition-delay:0s !important; } }
+  @media (prefers-contrast: more) { :root { --muted:#dfe7e0; --line:var(--ink); } }
 </style>
 <script type="importmap">
 { "imports": {
@@ -41,44 +165,64 @@
 </script>
 </head>
 <body>
-<div id="hud">
-  <h1>3D Gaussian Splatting</h1>
-  <div class="row"><select id="scene"></select><select id="lang" title="Language"></select></div>
-  <div class="row"><span id="stat"></span></div>
-  <div class="row">
-    <button id="prev" title="上一個拍攝點 ([)">◀ 路線</button>
-    <button id="next" title="下一個拍攝點 (])">路線 ▶</button>
-    <button id="reset" title="回到起點 (0)">起點</button>
+<div id="status"><div id="place" hidden><span id="placeicon"></span><span id="cellname"></span></div></div>
+<div id="lockhint" class="hidden"></div>
+<div id="load"><div class="box"><div id="loadtxt">…</div><div id="loadmb"></div><div id="bar" role="progressbar" aria-labelledby="loadtxt"><i></i><b></b></div></div></div>
+<div id="scrim"></div>
+<section id="hud" aria-labelledby="ttl">
+  <div id="hudhead"><i id="grip"></i>
+    <div><h1 id="ttl"></h1><p id="subtitle"></p></div>
+    <button id="help2" class="icon" type="button"></button>
+    <button id="close" class="icon" type="button"></button>
   </div>
-  <div class="row"><label for="speed" id="speedl">速度</label><input id="speed" type="range" min="1.5" max="9" step="0.5" value="3" autocomplete="off"><span id="speedv">3.0 m/s</span></div>
-  <div class="row"><label for="quality" id="qualityl">畫質</label><select id="quality"></select></div>
-  <div class="row" id="moverow" hidden><label for="move" id="movel">移動方式</label><select id="move"></select></div>
-  <div id="help">
-    點一下畫面鎖定滑鼠、移動滑鼠轉向，<kbd>Esc</kbd> 解除<br>
-    <kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> 前左後右　<kbd>Space</kbd> 上　<kbd>Shift</kbd> 下　<kbd>Ctrl</kbd> 或連按兩下 <kbd>W</kbd> 加速<br>
-    滾輪 放大縮小（按中鍵還原）　<kbd>F</kbd> 全螢幕　<kbd>[</kbd><kbd>]</kbd> 沿拍攝路線跳點　<kbd>0</kbd> 起點　<kbd>H</kbd> 隱藏面板
+  <div id="hudbody">
+    <label class="field wide" id="scenerow"><span id="scenel"></span><select id="scene"></select></label>
+    <div><div class="cap"><span id="routel"></span><output id="routev"></output></div>
+      <div class="group"><button id="prev" type="button"></button><button id="reset" type="button"></button><button id="next" type="button"></button></div></div>
+    <div><div class="cap"><label for="speed" id="speedl"></label><output id="speedv"></output></div><input id="speed" type="range" min="1.5" max="9" step="0.5" value="3" autocomplete="off"></div>
+    <div><div class="cap" id="qualityl"></div><div class="group seg" id="quality" role="radiogroup" aria-labelledby="qualityl"></div></div>
+    <div id="moverow" hidden><div class="cap" id="movel"></div><div class="group seg" id="move" role="radiogroup" aria-labelledby="movel"></div></div>
+    <label class="switch" id="aerow" hidden><span id="ael"></span><input id="ae" type="checkbox" role="switch" checked autocomplete="off"></label>
+    <label class="switch" id="celllockrow" hidden><span id="celllockl"></span><input id="celllock" type="checkbox" role="switch" autocomplete="off"></label>
+    <label class="switch" id="syncrow" hidden><span id="syncl"></span><input id="sync" type="checkbox" role="switch" autocomplete="off"></label>
+    <div id="alignslot" class="wide"></div>
+    <div id="editslot" class="wide" hidden></div>
+    <div><div class="cap" id="langl"></div><div class="group seg" id="lang" role="radiogroup" aria-labelledby="langl"></div></div>
+    <div class="wide"><p id="about"></p><p id="stat"></p></div>
   </div>
-  <div id="about"></div>
-</div>
-<button id="toggle" title="顯示/隱藏面板 (H)">☰</button>
-<div id="lockhint">點一下畫面鎖定滑鼠・<kbd>Esc</kbd> 解除</div>
-<div id="load"><div class="box"><div id="loadtxt">載入中…</div><div id="bar"><i></i></div></div></div>
+</section>
+<nav id="dock"><button id="help1" class="icon" type="button" aria-haspopup="dialog"></button><button id="toggle" class="icon" type="button" aria-controls="hud" aria-expanded="false"></button></nav>
+<dialog id="help" aria-labelledby="helpttl" tabindex="-1" autofocus>
+  <div id="helphead"><h2 id="helpttl"></h2><button id="helpx" class="icon" type="button" data-close></button></div>
+  <div id="helpbody"></div>
+  <button id="helpgo" type="button" data-close hidden></button>
+</dialog>
 
 <script type="module">
 import * as THREE from "three";
 import { SparkRenderer, SplatMesh } from "@sparkjsdev/spark";
-import { Joysticks, shouldShowJoysticks } from "./joystick.js?v=12041113";
-import { FlyControls } from "./fly.js?v=12041153";
-import { LANGS, STR, applySite, pickLang, saveLang } from "./i18n.js?v=12061200";
-import { Frames, QUALITIES, saveQuality } from "./frames.js?v=12030255";
-import { Perf } from "./perf.js?v=12030233";
-import { loadCollider } from "./collide.js?v=12030239";
-import { Align } from "./align.js?v=12031815";
-const BUILD = "12061200"; // shown by ?debug=1, so a cached page cannot pass for a new one: bump it with the ?v= stamps
+import { Joysticks, shouldShowJoysticks } from "./joystick.js?v=12270100";
+import { FlyControls, forControl } from "./fly.js?v=12270100";
+import { LANGS, STR, applySite, pickLang, saveLang } from "./i18n.js?v=12270100";
+import { Frames, QUALITIES, saveQuality } from "./frames.js?v=12270100";
+import { Perf } from "./perf.js?v=12270100";
+import { loadCollider } from "./collide.js?v=12270100";
+import { TabSync } from "./sync.js?v=12270100";
+import { Align } from "./align.js?v=12270100";
+// cellNow, aeS, curveC and curveG are for the test hook that colab/cells_check.py puts in front of "const clock".
+import { cellNow, lockedCell, away, lockCell, aeS, curveC, curveG, setupCells, startScene, locate, inView, stepCells, autoExposure, drawTarget, finishFrame } from "./cells.js?v=12270100";
+import { installWorkers, limitSh, lodOf, uploadOne, freeCopies, dropTree, initTree } from "./memory.js?v=12270100";
+import { Vis, canVis } from "./vis.js?v=12270100";
+import { $, Help, Panel, fillSlider, icon, segmented, setupFocus, store } from "./ui.js?v=12270100";
+const BUILD = "12270100"; // shown by ?debug=1, so a cached page cannot pass for a new one: bump it with the ?v= stamps
 
-const $ = (id) => document.getElementById(id);
 const params = new URLSearchParams(location.search);
-const renderer = new THREE.WebGLRenderer({ antialias: false });
+const off = (k) => params.get(k) === "0"; // ?name=0 switches one of the savings below off, for comparisons (list: README.md)
+installWorkers(!off("wfree"));
+// No depth buffer: the sky and the splats neither write nor need depth, so it was only cleared and carried along (33 MB at
+// 4K). ?depth=1 brings it back. ?gpu=high|low asks a laptop with two GPUs for one of them; by default the browser decides.
+const DEPTH = params.get("depth") === "1";
+const renderer = new THREE.WebGLRenderer({ antialias: false, depth: DEPTH, stencil: false, powerPreference: { high: "high-performance", low: "low-power" }[params.get("gpu")] ?? "default" });
 renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2)); // until the first frame; frames.js then sets it from the quality preset
 renderer.setSize(innerWidth, innerHeight);
 document.body.appendChild(renderer.domElement);
@@ -96,34 +240,71 @@ const FOV0 = camera.fov;
 // splat; frame time and power not measured yet. Default per scene ("ext": true in scenes.json: the merged and alignment
 // scenes and the long single ones, whose far ends lie 50-125 m from their origin); ?ext=1 / ?ext=0 overrides. The
 // renderer's accumulator format is fixed when it is created, so a scene change that needs the other format reloads.
+// The browser may show its stored copy of this page (a plain file server sends no cache rules, and a reopened tab does not ask),
+// so the page compares itself with the server's copy, which cache "reload" also stores, and loads that once if it is another build.
+const served = fetch(location.pathname, { cache: "reload" }).then((r) => (r.ok ? r.text() : "")).then((t) => t.match(/const BUILD = "(\d+)"/)?.[1]).catch(() => null);
 const metas = await (await fetch("scenes.json", { cache: "no-store" })).json();
+const servedBuild = await served;
+if (servedBuild && servedBuild !== BUILD) {
+  let again = true; // stays true without storage: no reload then, as it could repeat forever
+  try { again = sessionStorage.getItem("build") === servedBuild; sessionStorage.setItem("build", servedBuild); } catch {}
+  if (!again) { location.reload(); await new Promise(() => {}); }
+}
 applySite(await fetch("site.json", { cache: "no-store" }).then((r) => (r.ok ? r.json() : null)).catch(() => null));
 const startIdx = Math.max(0, metas.findIndex((m) => m.id === params.get("scene")));
 const extFor = (m) => (params.get("ext") === "1" ? true : params.get("ext") === "0" ? false : !!m?.ext);
 const EXT = extFor(metas[startIdx]);
-const spark = new SparkRenderer({ renderer, blurAmount: 0.3, lodRaycast: 0, accumExtSplats: EXT });
+// ?aext=0 (to be tested): keep float32 centers in the parts, but let the drawn set use the packed format. Its centers are
+// relative to the camera, so the banding above should not come back, and it takes 20 instead of 36 bytes a splat, three
+// times over. Its colours are 8 bit and end at 1, which may show where the exposure brightens a scene.
+const spark = new SparkRenderer({ renderer, blurAmount: 0.3, lodRaycast: 0, accumExtSplats: EXT && !off("aext"), depthTest: DEPTH });
 scene.add(spark);
+// Spark drops the LoD tree of a part that has been hidden for 3 s and builds it again when it returns; until then the part
+// draws nothing. View cells hide parts for much longer, so the trees stay (dropTree marks the ones that can go). ?lodkeep=0
+// restores Spark's way.
+const LODKEEP = !off("lodkeep");
+if (LODKEEP) spark.lodCleanupTimeoutMs = 1e12;
 let lang = pickLang(), L = STR[lang];
 let statFn = null; // re-renders the status line after a language change
 $("loadtxt").textContent = L.loading; document.documentElement.lang = lang; document.title = L.title;
-// Flying speed in m/s: the panel's slider, saved in localStorage like the quality and the movement mode; ?speed= sets
+for (const [id, name] of [["toggle", "menu"], ["close", "close"], ["help1", "help"], ["help2", "help"], ["helpx", "close"], ["prev", "left"], ["next", "right"], ["placeicon", "pin"]]) $(id).innerHTML = icon(name);
+$("scenerow").insertAdjacentHTML("beforeend", icon("down"));
+// Flying speed in m/s: the menu's slider, saved in localStorage like the quality and the movement mode; ?speed= sets
 // it for one visit. Without the stored value a reload showed the browser's restored slider position next to the
 // default's number, and flew at the default. 3 m/s by default: 1.5 felt slow for scenes over a hundred metres long.
 const SPEED_MIN = 1.5, SPEED_MAX = 9, SPEED_DEFAULT = 3;
 let speed = SPEED_DEFAULT;
 // touch devices (or ?joy=1): floating move stick on the left half, up/down buttons bottom right, drag the view on the right half,
-// pinch to zoom (joystick.js). Desktop: Minecraft-style flight (fly.js).
+// pinch to zoom (joystick.js). Desktop: keyboard and mouse (fly.js).
 const touch = shouldShowJoysticks();
+// The menu is a bottom sheet on touch devices and in narrow windows, a panel in the corner otherwise (ui.js).
+const narrow = matchMedia("(max-width: 640px)"), isSheet = () => touch || narrow.matches;
+document.documentElement.classList.toggle("sheet", isSheet());
+setupFocus();
+const plain = off("hud") || params.has("bench"); // ?hud=0 (screenshots, tests) and benchmarks: no menu and no help at the start
+const firstVisit = !plain && !store.get("help");
+const help = new Help({ touch });
+const panel = new Panel({ isSheet, onToggle: (on, sheet) => {
+  if (on && document.pointerLockElement) document.exitPointerLock();
+  if (!sheet) store.set("panel", on ? "1" : "0");
+} });
+if (!touch) narrow.addEventListener("change", () => { document.documentElement.classList.toggle("sheet", isSheet()); panel.relayout(); }); // a touch device always has the sheet
+const openHelp = () => { if (document.pointerLockElement) document.exitPointerLock(); if (isSheet()) panel.set(false); help.show(); };
+$("help1").onclick = $("help2").onclick = openHelp;
 const frames = new Frames({ renderer, spark, camera, params, touch }); // when to render, at which resolution, quality presets
-const joy = touch ? new Joysticks({ canvas: renderer.domElement, getSpeed: () => speed, labels: [L.joyMove, L.joyLook],
+const joy = touch ? new Joysticks({ canvas: renderer.domElement, getSpeed: () => speed, labels: [L.touch.move, L.touch.look], hints: !firstVisit,
   onZoom: (k) => setFov(camera.fov * k), onZoomReset: () => setFov(FOV0) }) : null;
 // the page must never zoom (pinch is a camera gesture): Safari ignores user-scalable=no, so also block its gesture
 // events and multi-finger touchmove defaults
 for (const t of ["gesturestart", "gesturechange", "gestureend"]) document.addEventListener(t, (e) => e.preventDefault(), { passive: false });
 document.addEventListener("touchmove", (e) => { if (e.touches.length > 1) e.preventDefault(); }, { passive: false });
 document.addEventListener("dblclick", (e) => e.preventDefault(), { passive: false });
-const fly = touch ? null : new FlyControls({ canvas: renderer.domElement, getSpeed: () => speed,
-  onLockChange: (on) => $("lockhint").classList.toggle("hidden", on) });
+const fly = touch ? null : new FlyControls({ canvas: renderer.domElement, getSpeed: () => speed, blocked: () => help.open,
+  onLockChange: (on) => { document.documentElement.classList.toggle("locked", on); if (on) $("lockhint").classList.add("hidden"); } });
+if (!touch) { // until the first click
+  $("lockhint").classList.remove("hidden");
+  renderer.domElement.addEventListener("click", () => $("lockhint").classList.add("hidden"), { once: true });
+}
 if (touch) {
   // Phones in landscape lose much of the height to the address bar: a tap on the view enters fullscreen.
   // (iPhone Safari has no element fullscreen; there the hint never shows.)
@@ -141,43 +322,51 @@ if (touch) {
 }
 const sceneName = (m) => L.scenes[m.id] ?? m.name;
 function setStat(fn) { statFn = fn; $("stat").textContent = fn(); }
+let aeOn = true; // automatic exposure (scenes with "autoexp"; cells.js): the menu's switch and the B key
+function setAe(on) { aeOn = on; $("ae").checked = on; }
+$("ae").onchange = () => setAe($("ae").checked);
+const tip = (id, text, key) => { $(id).title = key ? `${text} (${key})` : text; $(id).setAttribute("aria-label", text); };
 function applyLang() {
   L = STR[lang];
   document.documentElement.lang = lang; document.title = L.title;
-  document.querySelector("#hud h1").textContent = L.title;
-  for (const [id, k, tip] of [["prev", "prev", "prevTip"], ["next", "next", "nextTip"], ["reset", "reset", "resetTip"]]) { $(id).textContent = L[k]; $(id).title = L[tip]; }
-  $("toggle").title = L.toggleTip; $("lang").title = L.lang; $("speedl").textContent = L.speed;
-  $("qualityl").textContent = L.quality; for (const o of $("quality").options) o.textContent = L.qualities[o.value];
-  $("movel").textContent = L.move; for (const o of $("move").options) o.textContent = L.moves[o.value];
-  $("help").innerHTML = touch ? L.helpTouch : L.helpDesktop;
-  $("lockhint").innerHTML = touch ? L.fsHint : L.lockhint; $("about").innerHTML = L.about;
-  joy?.setLabels(L.joyMove, L.joyLook);
+  const [, name, sub] = L.title.match(/^(.*?)(?: *[・·] *(3D Gaussian Splatting))?$/); // the sites' titles end with it
+  $("ttl").textContent = name; $("subtitle").textContent = sub ?? ""; $("subtitle").hidden = !sub;
+  tip("toggle", L.menu, touch ? "" : "H"); tip("close", L.close); tip("help1", L.help, touch ? "" : "?"); tip("help2", L.help, touch ? "" : "?");
+  tip("prev", L.prev, touch ? "" : "["); tip("next", L.next, touch ? "" : "]"); $("reset").textContent = L.reset; if (!touch) $("reset").title = "0";
+  for (const [id, k] of [["scenel", "scene"], ["routel", "route"], ["speedl", "speed"], ["qualityl", "quality"], ["movel", "move"], ["ael", "exposure"], ["celllockl", "lockCell"], ["syncl", "sync"], ["langl", "lang"]]) $(id).textContent = L[k];
+  qualitySeg.label((v) => L.qualities[v]); moveSeg.label((v) => L.moves[v]);
+  $("lockhint").textContent = touch ? L.fsHint : L.lockhint; $("about").innerHTML = L.about;
+  joy?.setLabels(L.touch.move, L.touch.look);
+  help.render(L, metas.some((m) => m.autoexp && !m.align), metas.some((m) => m.cells));
   for (const o of $("scene").options) o.textContent = sceneName(metas[+o.value]);
   if (statFn) $("stat").textContent = statFn();
+  if (cur) { showPoint(); placeShown = -2; }
 }
-for (const [k, v] of Object.entries(LANGS)) $("lang").add(new Option(v, k));
-$("lang").value = lang;
-$("lang").onchange = () => { lang = $("lang").value; saveLang(lang); applyLang(); $("lang").blur(); };
+const langSeg = segmented($("lang"), "lang", Object.keys(LANGS), lang, (v) => { lang = v; saveLang(lang); applyLang(); });
+langSeg.label((v) => LANGS[v]);
 // Quality: battery saver / standard / high (frames.js). ?q=perf|default|high > saved choice > standard.
-for (const q of QUALITIES) $("quality").add(new Option(q, q));
-$("quality").value = frames.quality;
-$("quality").onchange = () => { frames.setQuality($("quality").value); saveQuality(frames.quality); $("quality").blur(); };
+const qualitySeg = segmented($("quality"), "quality", QUALITIES, frames.quality, (v) => { frames.setQuality(v); saveQuality(frames.quality); });
 function setSpeed(v) { speed = Math.min(SPEED_MAX, Math.max(SPEED_MIN, Number.isFinite(v) ? v : SPEED_DEFAULT));
-  $("speed").value = speed; $("speedv").textContent = `${speed.toFixed(1)} m/s`; }
-setSpeed(params.has("speed") ? parseFloat(params.get("speed")) : (() => { try { return parseFloat(localStorage.getItem("speed") ?? ""); } catch { return NaN; } })());
+  $("speed").value = speed; $("speedv").textContent = `${speed.toFixed(1)} m/s`; fillSlider($("speed")); }
+setSpeed(parseFloat(params.get("speed") ?? store.get("speed") ?? ""));
 // wheel (or a pinch on a touch screen) = zoom (field of view); the mouse or a drag turns proportionally slower when
 // zoomed in. Middle click (two quick two-finger taps) resets.
 function setFov(f) { camera.fov = Math.min(100, Math.max(12, f)); camera.updateProjectionMatrix(); if (fly) fly.zoom = FOV0 / camera.fov; if (joy) joy.zoom = FOV0 / camera.fov; }
 renderer.domElement.addEventListener("wheel", (e) => { e.preventDefault(); setFov(camera.fov * (e.deltaY < 0 ? 1 / 1.1 : 1.1)); }, { passive: false });
 renderer.domElement.addEventListener("auxclick", (e) => { if (e.button === 1) { e.preventDefault(); setFov(FOV0); } });
-for (const b of document.querySelectorAll("#hud button, #toggle")) b.addEventListener("click", () => b.blur()); // keep Space for flying
-$("toggle").onclick = () => $("hud").classList.toggle("hidden");
-if (params.get("hud") === "0") $("hud").classList.add("hidden"); // ?hud=0 starts with the panel hidden
 addEventListener("resize", () => { camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix(); renderer.setSize(innerWidth, innerHeight); frames.invalidate(); });
 document.addEventListener("visibilitychange", () => frames.invalidate()); // the browser may have dropped the canvas content while hidden
 addEventListener("pageshow", () => frames.invalidate()); // back to a page kept in the back/forward cache
 
-let cur = null, parts = [], loadGen = 0, wp = 0;
+// A lost WebGL context (a phone short of memory, a driver reset) cannot be filled again: the parts' data was freed after its
+// upload (memory.js). Load the page again at the same place, but not over and over.
+renderer.domElement.addEventListener("webglcontextlost", () => { lost = true; $("load").className = ""; $("loadtxt").textContent = L.lost; $("loadmb").textContent = ""; $("bar").hidden = true; });
+renderer.domElement.addEventListener("webglcontextrestored", () => {
+  let last = 0; try { last = +sessionStorage.getItem("ctxReload") || 0; sessionStorage.setItem("ctxReload", Date.now()); } catch { last = Infinity; }
+  if (Date.now() - last > 60000) location.reload();
+});
+
+let cur = null, parts = [], loadGen = 0, wp = 0, lost = false;
 // Shared pose across scenes: a scene with "to_merged" (row-major 4x4, its file frame -> the merged frame of the whole site,
 // i.e. the 1F corridor's frame) reports and accepts the camera pose in that frame's building axes: u along the main
 // corridor, v across, z up (metres; the building runs at "align_angle", default 24 deg), heading (deg, 0 = +u, 90 = +v)
@@ -185,7 +374,11 @@ let cur = null, parts = [], loadGen = 0, wp = 0;
 // pose (the parts' own merge placements: the 2F corridor's single scene is not the corrected one).
 const ANG = (c) => THREE.MathUtils.degToRad(c?.align_angle ?? 24);
 const baseM = (c) => new THREE.Matrix4().compose(new THREE.Vector3().fromArray(c.pos), new THREE.Quaternion().fromArray(c.quat), new THREE.Vector3(1, 1, 1));
-const toMerged = (c) => (c?.to_merged ? new THREE.Matrix4().fromArray(c.to_merged.flat()).transpose().multiply(baseM(c).invert()) : null); // viewer -> merged
+const mergedM = new Map();
+function toMerged(c) { // viewer -> merged
+  if (!mergedM.has(c)) mergedM.set(c, c?.to_merged ? new THREE.Matrix4().fromArray(c.to_merged.flat()).transpose().multiply(baseM(c).invert()) : null);
+  return mergedM.get(c);
+}
 function getPose() {
   const P = toMerged(cur); if (!P) return null;
   const a = ANG(cur), cs = Math.cos(a), sn = Math.sin(a);
@@ -204,12 +397,15 @@ function setPose(q) {
 const fmtPose = (q) => q.map((x, i) => x.toFixed(i < 3 ? 2 : 1)).join(",");
 let pendingPose = (() => { const q = (params.get("at") ?? "").split(",").map(Number); return q.length === 5 && q.every(Number.isFinite) ? q : null; })();
 let lastAt = "";
+const atPos = new THREE.Vector3(), atQuat = new THREE.Quaternion();
 function trackPose() { // keep ?at= on the current pose (every half second, only when it changed)
+  if (camera.position.equals(atPos) && camera.quaternion.equals(atQuat)) return;
+  atPos.copy(camera.position); atQuat.copy(camera.quaternion);
   const q = getPose(); if (!q) return;
   const at = fmtPose(q); if (at === lastAt) return;
   lastAt = at; params.set("at", at); history.replaceState(null, "", `?${params}`);
 }
-const align = new Align({ camera, frames, hud: $("hud") }); // alignment review tools ("align": true scenes; align.js)
+const align = new Align({ camera, frames, slot: $("alignslot"), blocked: () => help.open }); // alignment review tools ("align": true scenes; align.js)
 
 function goto(w) {
   if (!cur || !w) return;
@@ -220,13 +416,11 @@ function goto(w) {
   collider?.stand(camera.position);  // a jump, not a walk: it may pass through a wall
 }
 // Collision (collide.js), for scenes with voxel data: ?walk=1 walks on the floor, ?collide=1 flies but stops at walls.
-// The panel offers it as "movement" (fly / fly with walls / walk) for scenes that have the data; flying freely stays
+// The menu offers it as "movement" (fly / fly with walls / walk) for scenes that have the data; flying freely stays
 // the default, since splat scenes have floaters and holes that walking runs into (the owner's call: an option for
-// those who want to try it). ?walk=1 and ?collide=1 choose a mode for this visit; the panel's choice is saved.
+// those who want to try it). ?walk=1 and ?collide=1 choose a mode for this visit; the menu's choice is saved.
 const MOVES = ["fly", "collide", "walk"];
-let moveMode = params.get("walk") === "1" ? "walk" : params.get("collide") === "1" ? "collide" : (() => {
-  try { const v = localStorage.getItem("move"); return MOVES.includes(v) ? v : "fly"; } catch { return "fly"; }
-})();
+let moveMode = params.get("walk") === "1" ? "walk" : params.get("collide") === "1" ? "collide" : MOVES.includes(store.get("move")) ? store.get("move") : "fly";
 let collider = null, colliderFor = null;
 // Loads the scene's collision data the first time a mode needs it (0.4-2.5 MB), not for every visitor.
 function useMove() {
@@ -237,22 +431,28 @@ function useMove() {
   loadCollider(c).then((col) => { if (gen === loadGen) { collider = col; col?.stand(camera.position); } },
     (e) => { console.error("collision data failed", e); if (gen === loadGen) colliderFor = null; });
 }
-for (const m of MOVES) $("move").add(new Option(m, m));
-$("move").value = moveMode;
-$("move").onchange = () => {
-  moveMode = $("move").value; try { localStorage.setItem("move", moveMode); } catch { /* storage may be blocked */ }
-  useMove(); $("move").blur();
-};
+const moveSeg = segmented($("move"), "move", MOVES, moveMode, (v) => { moveMode = v; store.set("move", v); useMove(); });
+const showPoint = () => { $("routev").textContent = L.point(wp + 1, cur.waypoints.length); };
 function step(d) {
   if (!cur) return;
   wp = (wp + d + cur.waypoints.length) % cur.waypoints.length;
-  goto(cur.waypoints[wp]);
-  setStat(() => L.point(wp + 1, cur.waypoints.length));
+  goto(cur.waypoints[wp]); showPoint();
 }
+// The same view in all tabs (sync.js). The menu shows the switch while another tab with the viewer is open.
+const tabs = new TabSync({ on: store.get("sync") === "1", get: () => { const q = cur && getPose(); return q && [q, camera.fov]; },
+  set: (q, fov) => { if (!cur || pendingPose) return false; if (setPose(q)) { setFov(fov); frames.invalidate(); } return true; },
+  raw: () => [...camera.position.toArray(), ...camera.quaternion.toArray(), camera.fov],
+  onPeers: (n) => { $("syncrow").hidden = !n; }, onChange: (on) => { $("sync").checked = on; store.set("sync", on ? "1" : "0"); } });
+$("sync").checked = tabs.on; $("sync").onchange = () => tabs.setOn($("sync").checked);
+for (const t of ["wheel", "pointerdown", "keydown", "touchmove"]) addEventListener(t, () => tabs.touch(), { capture: true, passive: true });
+addEventListener("pagehide", () => tabs.leave()); addEventListener("pageshow", (e) => { if (e.persisted) tabs.back(); });
+function restart() { if (cur) { wp = 0; goto(cur.start); showPoint(); } }
 // A scene is one SPZ ("url"), several ("urls"), or "parts": [{url, bytes, n, min, max}] = parts of one model with
 // their splat counts and bounding boxes in viewer coordinates (scripts/ply_split.py). All parts share the scene's
-// quat/pos, and Spark sorts the splats of all loaded meshes together, so there is no seam between loaded parts.
-// Parts load nearest to the camera first, PARALLEL at a time; the overlay closes when the view is complete (checkReady).
+// quat/pos unless it has its own matrix ("m": 4x4 viewer <- part, column-major, uniform scale; parts of one scene may have
+// different ones), and Spark sorts the splats of all loaded meshes together, so there is no seam between loaded parts.
+// Parts load nearest to the camera first (with view cells: those of the camera's cell first), PARALLEL at a time; the
+// overlay closes when the view is complete (checkReady).
 // Splat budget (?budget= in millions; default: none): when a nearer part does not fit, the farthest loaded part is
 // released, but only if it is clearly farther than the newcomer (d_far >= 1.5 * d_new + 5 m). That margin keeps two
 // parts at similar distances from swapping back and forth. Touch devices used to default to 2M: in the 4.3M merged
@@ -276,36 +476,62 @@ const BUDGET = (() => { const q = parseFloat(params.get("budget")); return q > 0
 // Parts that load at the same time (?par= overrides): as many as Spark's pool has decode workers (4). Decoding a part
 // and building its LoD tree takes the CPU, not the network, so more at once finish sooner: the five parts of the
 // merged site were all in after 8 s instead of 13 s with two at a time (desktop, local server), and the nearest part
-// was no later (3.9 s against 3.7 s). The loading box waits for all of them anyway.
-const PARALLEL = Math.max(1, parseInt(params.get("par") ?? "4", 10) || 4);
-const partDist = (p) => (p.box ? p.box.distanceToPoint(camera.position) : 0);
+// was no later (3.9 s against 3.7 s). The loading box waits for all of them anyway. Two on touch devices: each one takes
+// about 380 MB while it works (memory.js), and four at once are more than an iPhone gives a page.
+const PARALLEL = Math.max(1, parseInt(params.get("par") ?? (touch ? "2" : "4"), 10) || 4);
+const SH = (() => { const v = parseInt(params.get("sh") ?? "", 10); return v >= 0 ? v : touch ? 2 : 3; })(); // memory.js
+const EDIT = params.get("edit") === "1"; // the owner's tools (edit.js)
+const FREE = !off("free"), WARM = !off("warm");
+// Scenes with visibility lists are drawn by vis.js instead of Spark: only the splats that matter from here, all at their original
+// size. ?vis=0 shows them with Spark, as edit=1 does (its box needs Spark's per-splat edits).
+const visFor = (c) => !!c?.vis && !off("vis") && !EDIT && canVis(renderer);
+let vis = null;
+const partDist = (p) => (p.box ? p.box.distanceToPoint(camera.position) : 0) + (inView(p) ? 0 : 1e4);
 const loadedSplats = () => parts.reduce((a, p) => a + (p.state === 2 ? p.n : 0), 0);
 function showProgress() {
   const name = sceneName(cur), act = parts.filter((p) => p.state === 1);
   const done = parts.reduce((a, p) => a + (p.state === 2 ? p.bytes || p.got : p.state === 1 ? p.got : 0), 0);
   const total = cur.bytes ?? (parts.every((p) => p.bytes || p.tot) ? parts.reduce((a, p) => a + (p.bytes || p.tot), 0) : 0);
   const mb = `${(done / 1e6).toFixed(0)}${total ? ` / ${(total / 1e6).toFixed(0)}` : ""} MB`;
-  if (total) $("bar").firstElementChild.style.width = `${Math.min(100, (done / total) * 100).toFixed(0)}%`;
-  $("loadtxt").textContent = loadingView && !act.length && parts.every((p) => p.state !== 0 || budgetBlocked) ? L.preparing : `${L.loadingScene(name)} ${mb}`;
+  if (lost) return;
+  if (total) { const pc = Math.min(100, (done / total) * 100).toFixed(0); $("bar").firstElementChild.style.width = `${pc}%`; $("bar").setAttribute("aria-valuenow", pc); }
+  $("loadtxt").textContent = !loadingView ? L.loadingRest : !act.length && parts.every((p) => p.state !== 0 || budgetBlocked) ? L.preparing : L.loadingScene(name);
+  $("loadmb").textContent = mb;
   if (act.length || loadingView) setStat(() => `${L.loading} ${mb}`);
   else { const n = loadedSplats().toLocaleString(), len = cur.path_len_m.toFixed(0); setStat(() => L.stat(n, len)); }
 }
 function startPart(p) {
   const gen = loadGen, c = cur;
   p.state = 1; p.got = 0;
-  const m = new SplatMesh({ url: p.url, lod: lodFor(c), extSplats: EXT, onProgress: (e) => { if (gen !== loadGen) return; p.got = e.loaded; p.tot = e.lengthComputable ? e.total : 0; showProgress(); } });
+  if (vis?.on) return startVisPart(p, gen);
+  const m = new SplatMesh({ url: p.url, lod: lodFor(c), extSplats: EXT, editable: EDIT, raycastable: false, onProgress: (e) => { if (gen !== loadGen) return; p.got = e.loaded; p.tot = e.lengthComputable ? e.total : 0; showProgress(); } });
   m.quaternion.fromArray(c.quat); m.position.fromArray(c.pos);
+  if (p.m) new THREE.Matrix4().fromArray(p.m).decompose(m.position, m.quaternion, m.scale);
+  if (p.cell !== undefined) { m.opacity = p.fade; m.visible = p.fade > 0; }
   p.mesh = m;
   return m.initialized.then(() => {
     if (gen !== loadGen || p.mesh !== m) { m.dispose?.(); return; }
+    limitSh(m, SH);
     scene.add(m); frames.invalidate(); p.state = 2; p.n = p.n || m.packedSplats?.numSplats || m.extSplats?.numSplats || m.numSplats || 0;
-    align.onMesh(p); lastAdd = performance.now();
+    align.onMesh(p); if (inView(p)) lastAdd = performance.now(); // a part of another cell is not drawn: no sort follows
     showProgress(); manageParts();
   }, (e) => { console.error("part failed", p.url, e); if (gen === loadGen) { p.state = 3; p.mesh = null; showProgress(); manageParts(); } });
 }
+// The same for vis.js. The part's "mesh" only carries what cells.js sets on it.
+function startVisPart(p, gen) {
+  const id = parts.indexOf(p), m = p.mesh = { vis: true, visible: p.fade > 0, opacity: p.fade, recolor: new THREE.Color(1, 1, 1), ready: () => vis.shows(p.cell) };
+  return vis.loadPart(id, p.url, (got, tot) => { if (gen !== loadGen) return; p.got = got; p.tot = tot; showProgress(); }).then((n) => {
+    if (gen !== loadGen || p.mesh !== m) return;
+    p.state = 2; p.n = n; p.warm = p.freed = true; if (inView(p)) lastAdd = performance.now();
+    frames.invalidate(); showProgress(); manageParts();
+  }, (e) => { if (gen !== loadGen) return; console.error("part failed", p.url, e); p.state = 3; p.mesh = null; showProgress(); manageParts(); });
+}
+// Takes a part's mesh out for good, with what Spark's LoD worker holds for it.
+function dropPart(p) { if (p.mesh.vis) { p.mesh = null; p.freed = p.warm = false; return; } scene.remove(p.mesh); dropTree(spark, p.mesh); p.mesh.dispose?.(); p.mesh = null; p.freed = p.warm = false; frames.invalidate(); }
 function manageParts() {
   if (!cur) return;
   budgetBlocked = false;
+  if (!parts.some((p) => p.state === 0)) return;
   while (parts.filter((p) => p.state === 1).length < PARALLEL) {
     const cand = parts.filter((p) => p.state === 0).sort((a, b) => partDist(a) - partDist(b))[0];
     if (!cand) return;
@@ -313,7 +539,7 @@ function manageParts() {
     if (used > 0 && used + cand.n > BUDGET) {  // over budget: release the farthest part, or keep what we have
       const far = parts.filter((p) => p.state === 2).sort((a, b) => partDist(b) - partDist(a))[0];
       if (!far || partDist(far) < 1.5 * partDist(cand) + 5) { budgetBlocked = true; return; }
-      scene.remove(far.mesh); far.mesh.dispose?.(); far.mesh = null; far.state = 0; frames.invalidate();
+      dropPart(far); far.state = 0; if (far.cell !== undefined && !far.always) far.fade = 0;
       if (used - far.n + cand.n > BUDGET) continue;  // still too much: release another one
     }
     startPart(cand);
@@ -328,23 +554,51 @@ function manageParts() {
 // The box sits over the middle of the view and lets the parts that are in already show around it. It is shown again
 // only when a new scene loads, not when parts swap under ?budget=. READY_GIVEUP_MS after the parts are in it closes
 // anyway, so a Spark state this does not foresee cannot keep it up forever.
+// With view cells "the view" is the camera's cell: once that is complete, the box shrinks into the corner ("mini") while the
+// other buildings load, and it grows again if the camera walks into one that is not there yet. It is "hidden" when
+// everything is in (colab/cells_check.py waits for that).
 const READY_HOLD_MS = 400, READY_GIVEUP_MS = 30000;
-let loadingView = false, budgetBlocked = false, lastAdd = 0, settledAt = 0, readySince = 0;
+let loadingView = false, loadDone = false, budgetBlocked = false, lastAdd = 0, settledAt = 0, readySince = 0;
 function sparkIdle() {
+  if (vis?.on) return vis.idle() && need0().every((p) => p.state !== 2 || vis.shows(p.cell));
   const s = spark;
   return !s.sortDirty && !s.sorting && s.sortTimeoutId === undefined && !s.lodDirty && !s.lodInitQueue?.length && s.lodWorker?.queue == null && s.lastSortTime > lastAdd;
 }
+const need0 = () => parts.filter(inView);
 function checkReady(now) {
-  if (!loadingView) return;
-  const shown = parts.filter((p) => p.state === 2);
-  const settled = !parts.some((p) => p.state === 1) && (!parts.some((p) => p.state === 0) || budgetBlocked);
-  if (!settled) { settledAt = readySince = 0; return; }
-  settledAt ||= now;
-  const lodOk = shown.every((p) => !(p.mesh.packedSplats?.lodSplats || p.mesh.extSplats?.lodSplats) || spark.lodInstances?.has(p.mesh));
-  if (shown.length && lodOk && sparkIdle()) readySince ||= now; else readySince = 0;
-  if ((readySince && now - readySince >= READY_HOLD_MS) || !shown.length || now - settledAt >= READY_GIVEUP_MS) {
-    loadingView = false; $("load").classList.add("hidden"); showProgress();
-  }
+  if (loadDone || lost) return;
+  const pending = (p) => p.state === 1 || (p.state === 0 && !budgetBlocked), need = parts.filter(inView);
+  if (loadingView) {
+    if (need.some(pending)) { settledAt = readySince = 0; return; }
+    settledAt ||= now;
+    const shown = need.filter((p) => p.state === 2 && (cur.cells || p.mesh.visible)); // align.js hides parts on purpose
+    const lodOk = shown.every((p) => p.mesh.visible && (!lodOf(p.mesh) || spark.lodInstances?.has(p.mesh)));
+    if (shown.length && lodOk && sparkIdle()) readySince ||= now; else readySince = 0;
+    if (!((readySince && now - readySince >= READY_HOLD_MS) || !shown.length || now - settledAt >= READY_GIVEUP_MS)) return;
+    loadingView = false; showProgress();
+  } else if (need.some(pending)) { loadingView = true; settledAt = readySince = 0; }
+  loadDone = !loadingView && !parts.some(pending);
+  $("load").className = loadDone ? "hidden" : loadingView ? "" : "mini";
+}
+// Housekeeping for loaded parts, while the picture stands still: hand the parts of other cells to the GPU and to the LoD
+// worker ahead of time, one texture at a time (?warm=0: only when they are first drawn), and free copies that are no longer
+// needed (?free=0: keep them; both in memory.js).
+function tendParts() {
+  if (frames.moving || loadingView || lost) return;
+  const p = parts.find((q) => q.state === 2 && !q.warm);
+  if (p && WARM) { if (!uploadOne(renderer, p.mesh)) { p.warm = true; if (LODKEEP) initTree(spark, p.mesh); } return; }
+  if (FREE) for (const q of parts) if (q.state === 2 && !q.freed) { if (WARM && LODKEEP) initTree(spark, q.mesh); q.freed = freeCopies(renderer, spark, q.mesh, LODKEEP); }
+}
+// Keep one cell on the screen wherever the camera goes (?cell=), e.g. to look at a building's inside from outside.
+function showLock(c) { lockCell(c); $("celllock").checked = c >= 0; if (c >= 0) params.set("cell", c); else params.delete("cell"); }
+function setLock(on) { showLock(on ? cellNow : -1); history.replaceState(null, "", `?${params}`); locate(); manageParts(); frames.invalidate(); }
+$("celllock").onchange = () => setLock($("celllock").checked);
+let placeShown = -2; // name of the camera's cell, top left
+function showPlace(c) {
+  const k = c + (lockedCell >= 0 ? 100 : 0); if (k === placeShown) return;
+  placeShown = k;
+  const name = c < 0 ? "" : L.cells?.[c] ?? cur.cells.names?.[c] ?? "";
+  $("cellname").textContent = name && lockedCell >= 0 ? L.locked(name) : name; $("place").hidden = !name; document.documentElement.classList.toggle("cells", !!name);
 }
 // Learned sky (exterior scenes trained with Spirula's skybox): "sky": {"url": equirect image, "m": 3x3 row-major rotation from
 // viewer directions to the trainer's frame}. Spirula's equirect convention (checkpoint/BackgroundExport.cpp): for a unit
@@ -358,32 +612,36 @@ function setSky(cfg) {
   tex.wrapS = THREE.RepeatWrapping; tex.minFilter = THREE.LinearFilter; tex.generateMipmaps = false;
   const m = new THREE.Matrix3().fromArray(cfg.m ?? [1, 0, 0, 0, 1, 0, 0, 0, 1]).transpose(); // fromArray is column-major
   const mat = new THREE.ShaderMaterial({ side: THREE.BackSide, depthWrite: false, depthTest: false,
-    uniforms: { map: { value: tex }, M: { value: m } },
+    uniforms: { map: { value: tex }, M: { value: m }, gain: { value: 1 } },
     vertexShader: "varying vec3 vDir; void main() { vDir = position; vec4 p = projectionMatrix * modelViewMatrix * vec4(position, 1.0); gl_Position = p.xyww; }",
-    fragmentShader: `uniform sampler2D map; uniform mat3 M; varying vec3 vDir;
+    fragmentShader: `uniform sampler2D map; uniform mat3 M; uniform float gain; varying vec3 vDir;
       void main() { vec3 d = normalize(M * normalize(vDir));
         vec2 uv = vec2(atan(d.x, d.z) / 6.28318530718 + 0.5, 0.5 + asin(clamp(d.y, -1.0, 1.0)) / 3.14159265359);
         gl_FragColor = vec4(texture2D(map, uv).rgb, 1.0);
         #include <colorspace_fragment>
+        gl_FragColor.rgb *= gain;  // same brightness factor as the splats (cells.js), undone with them by the curve pass
       }` });
   sky = new THREE.Mesh(new THREE.SphereGeometry(100, 48, 24), mat);
   sky.renderOrder = -1; sky.frustumCulled = false;
-  sky.onBeforeRender = () => sky.position.copy(camera.position);
   scene.add(sky);
 }
 async function load(i) {
   cur = metas[i]; wp = 0; loadGen++; frames.invalidate();
   collider = null; colliderFor = null;
   setSky(cur.sky);
-  for (const p of parts) if (p.mesh) { scene.remove(p.mesh); p.mesh.dispose?.(); }
+  for (const p of parts) if (p.mesh) dropPart(p);
   const V = (a) => new THREE.Vector3().fromArray(a);
   parts = (cur.parts ?? (cur.urls ?? [cur.url]).map((url) => ({ url }))).map((q, k) => ({ url: q.url, name: q.part ?? `part${k}`, bytes: q.bytes ?? 0, n: q.n ?? 0,
-    box: q.min && q.max ? new THREE.Box3(V(q.min), V(q.max)) : null, mesh: null, state: 0, got: 0, tot: 0 })); // state: 0 idle, 1 loading, 2 shown, 3 failed
-  $("load").classList.remove("hidden"); $("loadtxt").textContent = L.loadingScene(sceneName(cur)); $("bar").firstElementChild.style.width = "0";
-  loadingView = true; settledAt = readySince = 0; lastAdd = performance.now();
+    cell: q.cell, m: q.m, always: q.always, fade: q.always ? 1 : 0, box: q.min && q.max ? new THREE.Box3(V(q.min), V(q.max)) : null, mesh: null, state: 0, got: 0, tot: 0 })); // state: 0 idle, 1 loading, 2 shown, 3 failed
+  $("load").className = ""; $("loadtxt").textContent = L.loadingScene(sceneName(cur)); $("loadmb").textContent = ""; $("bar").firstElementChild.style.width = "0"; placeShown = -2;
+  loadingView = true; loadDone = false; settledAt = readySince = 0; lastAdd = performance.now();
+  if (visFor(cur)) { vis ??= new Vis({ renderer, camera, invalidate: () => frames.invalidate(), sh: SH, slabs: parseInt(params.get("slabs") ?? (touch ? "4" : "8"), 10) || 0, version: "?v=12270100" }); vis.open(cur.vis, cur.parts); } else vis?.close();
+  spark.visible = !vis?.on; frames.vis = vis?.on ? vis : null; frames.setQuality(frames.quality);
+  const lc = parseInt(params.get("cell") ?? "", 10); showLock(cur.cells && lc >= 0 && lc < (cur.cells.names?.length ?? 1) ? lc : -1); $("celllockrow").hidden = !cur.cells;
   goto(cur.start);
   if (pendingPose) { setPose(pendingPose); pendingPose = null; }
   if (!cur.to_merged) params.delete("at");
+  startScene(cur); $("aerow").hidden = !cur.autoexp || !!cur.align; showPoint();
   align.onScene(cur, parts);
   useMove();
   manageParts();
@@ -391,39 +649,96 @@ async function load(i) {
 }
 window.viewerDebug = (pos, dir) => (pos && (dir ? goto({ pos, dir }) : camera.position.fromArray(pos)), frames.invalidate(), { dir: camera.getWorldDirection(new THREE.Vector3()).toArray(), fov: camera.fov, speed, collision: collider && moveMode !== "fly" ? moveMode : null, budget: BUDGET, lod: (cur && lodFor(cur)) ?? null, cam: camera.position.toArray(), parts: parts.map((p) => ({ url: p.url, state: p.state, n: p.n, d: +partDist(p).toFixed(1) })) }); // for tests (viewer/tools)
 
+window.viewerPose = (q) => { setPose(q); frames.invalidate(); }; window.viewerVis = () => vis?.on && { n: vis.n, idle: vis.idle(), ...vis.stats };      // for tests
+setupCells({ renderer, spark, camera, frames, params, touch });
 for (const [i, m] of metas.entries()) $("scene").add(new Option(sceneName(m), i));
+$("scenerow").hidden = metas.length < 2;
+let edit = null;
+if (EDIT) {
+  const { EditTools } = await import("./edit.js?v=12270100"); $("editslot").hidden = false;
+  edit = new EditTools({ slot: $("editslot"), scene, frames, params, pose: () => cur && getPose(), save: () => history.replaceState(null, "", `?${params}`),
+    frame: () => { const P = toMerged(cur); return P && P.clone().invert().multiply(new THREE.Matrix4().makeRotationZ(ANG(cur))); } });
+}
 applyLang();
 $("scene").value = String(startIdx);
 $("scene").onchange = () => {
   const i = +$("scene").value, m = metas[i];
   pendingPose = getPose(); // the same place in the next scene (scenes with "to_merged" on both sides)
   if (extFor(m) !== EXT) { params.set("scene", m.id); if (pendingPose) params.set("at", fmtPose(pendingPose)); location.search = `?${params}`; return; } // other splat format: reload
-  load(i); $("scene").blur();
+  load(i);
 };
 $("prev").onclick = () => step(-1);
 $("next").onclick = () => step(1);
-$("reset").onclick = () => { wp = 0; goto(cur.start); };
+$("reset").onclick = restart;
 $("speed").oninput = () => setSpeed(+$("speed").value);
-$("speed").onchange = () => { try { localStorage.setItem("speed", String(speed)); } catch { /* storage may be blocked */ } $("speed").blur(); };
+$("speed").onchange = () => store.set("speed", String(speed));
+// The brackets by what the key types (they are elsewhere on a Japanese keyboard), also through an input method; the
+// others by their place, which works in any input method.
+const bracket = (e) => ("[{「『".includes(e.key) ? -1 : "]}」』".includes(e.key) ? 1 : e.key === "Process" ? { BracketLeft: -1, BracketRight: 1 }[e.code] : 0);
 addEventListener("keydown", (e) => {
-  if (e.target.tagName === "SELECT" || e.target.tagName === "INPUT") return;
-  if (e.key === "[") step(-1); else if (e.key === "]") step(1);
-  else if (e.key === "h" || e.key === "H") $("hud").classList.toggle("hidden");
-  else if (e.key === "0") { wp = 0; goto(cur.start); }
+  if (e.ctrlKey || e.metaKey || e.altKey || forControl(e)) return;
+  if (e.key === "?" || (e.code === "Slash" && e.shiftKey)) { e.preventDefault(); if (help.open) help.toggle(); else openHelp(); return; }
+  if (help.open) return;
+  if (edit && !e.repeat && edit.key(e)) return;
+  if (bracket(e)) step(bracket(e));
+  else if (e.code === "Digit0" || e.code === "Numpad0") restart();
+  else if (e.repeat) return;
+  else if (e.code === "KeyH") panel.set(document.pointerLockElement ? (document.exitPointerLock(), true) : !panel.open);
+  else if (e.code === "KeyL" && cur?.cells) setLock(lockedCell < 0);
+  else if (e.code === "KeyB" && cur?.autoexp && !cur.align) setAe(!aeOn);
+  else if (e.code === "Escape" && panel.open && isSheet()) panel.set(false);
 });
-await load(+$("scene").value);
+if (!plain && !isSheet() && store.get("panel") !== "0") panel.set(true);
+if (firstVisit) help.show(true);
+await load(startIdx);
 const perf = new Perf({ renderer, spark, camera, params, frames, build: BUILD, getParts: () => parts, getMeta: () => cur }); // ?debug=1, ?bench= (perf.js)
+const vsize = new THREE.Vector2();
+if (vis) vis.onOrder = (ms) => perf.orderDone(ms);
+function drawFrame() {
+  if (sky) sky.position.copy(camera.position);      // before three.js makes the matrices: onBeforeRender comes after that, one picture late
+  const to = drawTarget(); // a buffer with more than 8 bits a channel (cells.js)
+  if (vis?.on) {
+    const { x, y } = renderer.getDrawingBufferSize(vsize);
+    for (const [i, p] of parts.entries()) if (p.mesh) vis.look(i, p.mesh.recolor.r, p.mesh.visible ? p.mesh.opacity : 0);
+    vis.project(x, y); renderer.setRenderTarget(to); renderer.render(scene, camera); vis.draw(x, y);
+  } else { renderer.setRenderTarget(to); renderer.render(scene, camera); }
+  renderer.setRenderTarget(null);
+  finishFrame(aeOn);
+}
+// For tests: milliseconds a frame of this view takes the GPU, drawn n times without a pause (the size on the screen, or w x h).
+window.viewerTime = (n = 20, w = 0, h = 0) => { const gl = renderer.getContext(), px = new Uint8Array(4), old = renderer.getPixelRatio(); if (w) { renderer.setPixelRatio(1); renderer.setSize(w, h, false); }
+  const go = (k) => { const t = performance.now(); for (let i = 0; i < k; i++) { if (vis) vis.drawn = null; drawFrame(); } gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px); renderer.resetState(); return performance.now() - t; };
+  go(5); const ms = go(n) / n; if (w) { renderer.setPixelRatio(old); renderer.setSize(innerWidth, innerHeight); } frames.invalidate(); return +ms.toFixed(2); };
 const clock = new THREE.Clock();
-let partTick = 0;
-renderer.setAnimationLoop((now) => {
+let partTick = 0, tendTick = 0;
+function tick(now) {
+  if (document.hidden) return; // only the slow timer below still runs then
   frames.begin(now);
   const dt = clock.getDelta(); joy?.update(camera, dt); fly?.update(camera, dt);
   if (moveMode !== "fly") collider?.apply(camera, dt, moveMode === "walk");
+  if (!perf.benchLabel) tabs.tick();
   perf.tick();  // after the controls: a running bench owns the camera
+  locate(); edit?.tick();
   if ((partTick += dt) > 0.5) { partTick = 0; manageParts(); trackPose(); }  // load / release parts as the camera moves
+  if ((tendTick += dt) > 0.1) { tendTick = 0; tendParts(); }
+  showPlace(stepCells(dt, parts, sky)); autoExposure(dt, parts, sky, aeOn);
   checkReady(now);  // every tick: rendering is on demand, so a finished sort may not bring another frame
-  if (frames.due(now)) perf.render(scene, camera);  // only when something changed (frames.js)
-});
+  if (vis?.on && frames.orderDue(now)) vis.ask([...new Set(parts.filter((p) => p.mesh?.visible && p.state === 2).map((p) => p.cell))], away);
+  if (frames.due(now)) { wake(); perf.render(drawFrame); }  // only when something changed (frames.js)
+  else if (SLEEP && !slow && loadDone && now - busyAt > SLEEP_MS && !joy?.active && !fly?.active) { cancelAnimationFrame(raf); slow = setInterval(() => tick(performance.now()), SLOW_MS); }
+}
+// A view that stands still needs no ticks at the display's rate (up to 120 a second). After SLEEP_MS without a frame or any
+// input the ticks slow down to one every SLOW_MS; input, Spark and anything that asks for a frame bring the full rate back at
+// once, and whatever they should miss is still seen by the next slow tick. ?sleep=0 keeps the full rate.
+const SLEEP = !off("sleep") && !perf.debug && !perf.benchLabel, SLEEP_MS = 2000, SLOW_MS = 200;
+// (Not three's setAnimationLoop: stopping that from inside the tick does not stop it.)
+let slow = 0, raf = 0, busyAt = performance.now();
+const loop = (now) => { raf = requestAnimationFrame(loop); tick(now); };
+function wake() { busyAt = performance.now(); if (slow) { clearInterval(slow); slow = 0; raf = requestAnimationFrame(loop); } }
+for (const t of ["pointerdown", "wheel", "keydown", "touchstart", "resize", "focus", "pageshow", "pointerlockchange", "visibilitychange"]) addEventListener(t, wake, { capture: true, passive: true });
+addEventListener("mousemove", () => { if (fly?.locked) wake(); }, { capture: true, passive: true });
+frames.onInvalidate = spark.onDirty = wake;
+raf = requestAnimationFrame(loop);
 </script>
 </body>
 </html>

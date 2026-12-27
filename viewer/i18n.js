@@ -1,71 +1,79 @@
 // UI strings: Traditional Chinese (Taiwan), Japanese, English (US). Language: ?lang= > saved choice > browser > English.
 const REPO = "https://github.com/kennyfs/insta360-3dgs-reconstruction";
-const K = (s) => `<kbd>${s}</kbd>`;
-const WASD = K("W") + K("A") + K("S") + K("D");
 
-// Site strings (title, about, scene names per language) come from site.json next to scenes.json
+// Site strings (title, about, scene and cell names per language) come from site.json next to scenes.json
 // (sites/<site>/viewer/site.json in the repo); applySite merges them in.
 export function applySite(site) {
   for (const [l, S] of Object.entries(STR)) {
     if (site?.title?.[l]) S.title = site.title[l];
     S.about = (site?.about?.[l] ? site.about[l] + "<br>" : "") + S.credit;
     Object.assign(S.scenes, site?.scenes?.[l] ?? {});
+    S.cells = site?.cells?.[l] ?? null;   // names of a scene's view cells, by index; null: the ones in scenes.json
   }
 }
 
-export const LANGS = { "zh-TW": "繁體中文", ja: "日本語", en: "English" };
+export const LANGS = { "zh-TW": "中文", ja: "日本語", en: "English" };
 
 export const STR = {
   "zh-TW": {
     title: "3D Gaussian Splatting",
-    prev: "◀ 路線", next: "路線 ▶", reset: "起點",
-    prevTip: "上一個拍攝點 ([)", nextTip: "下一個拍攝點 (])", resetTip: "回到起點 (0)", toggleTip: "顯示／隱藏面板 (H)",
-    speed: "速度", lang: "語言",
-    quality: "畫質", qualities: { perf: "省電", default: "標準", high: "高畫質" },
-    move: "移動方式", moves: { fly: "飛行", collide: "飛行（不穿牆）", walk: "行走" },
-    helpDesktop: `點一下畫面鎖定滑鼠、移動滑鼠轉向，${K("Esc")} 解除<br>${WASD} 前左後右　${K("Space")} 上　${K("Shift")} 下　${K("Ctrl")} 或連按兩下 ${K("W")} 加速<br>滾輪 放大縮小（按中鍵還原）　${K("F")} 全螢幕　${K("[")}${K("]")} 沿拍攝路線跳點　${K("0")} 起點　${K("H")} 隱藏面板`,
-    helpTouch: "左半邊拖曳：前後左右移動　右半邊拖曳：轉向　⤒ ⤓ 上下<br>雙指捏合：放大縮小（雙指點兩下還原）　◀ ▶ 沿拍攝路線跳點",
-    lockhint: `點一下畫面鎖定滑鼠・${K("Esc")} 解除`,
-    fsHint: "點一下畫面進入全螢幕",
-    loading: "載入中…", loadingScene: (n) => `載入 ${n}…`, preparing: "準備畫面中…",
-    stat: (n, m) => `${n} splats・路線 ${m} m`, point: (i, n) => `點 ${i}/${n}`,
-    joyMove: "移動", joyLook: "轉向",
+    menu: "選單", close: "關閉", help: "操作方式", start: "開始參觀",
+    scene: "場景", lang: "語言",
+    route: "拍攝路線", prev: "上一個拍攝點", next: "下一個拍攝點", reset: "起點",
+    speed: "速度", exposure: "自動曝光", sync: "分頁視角同步", lockCell: "鎖定分區", locked: (n) => `${n}・鎖定`,
+    quality: "畫質", qualities: { perf: "省電", default: "標準", high: "高" },
+    move: "移動方式", moves: { fly: "飛行", collide: "不穿牆", walk: "行走" },
+    keyboard: "鍵盤", mouse: "滑鼠",
+    keys: { move: "移動", fast: "連按兩下並按住可加速", up: "上升", down: "下降", look: "轉向", route: "前後拍攝點", reset: "回起點", exposure: "自動曝光", full: "全螢幕", menu: "選單", help: "操作方式" },
+    mice: { click: "鎖定滑鼠", move: "轉向", wheel: "縮放", middle: "還原縮放", esc: "解除鎖定" },
+    acts: { click: "點畫面", move: "移動", wheel: "滾輪", middle: "中鍵" },
+    touch: { move: "拖曳移動", look: "拖曳轉向", updown: "上下", pinch: "兩指開合", zoom: "縮放", tap2: "兩指點兩下", unzoom: "還原縮放" },
+    lockhint: "點一下畫面開始", fsHint: "點一下畫面進入全螢幕",
+    loading: "載入中…", loadingScene: (n) => `正在載入${/^[\x20-\x7e]/.test(n) ? " " : ""}${n}`, loadingRest: "正在載入其他區域", preparing: "正在準備畫面",
+    lost: "畫面中斷，請重新整理頁面",
+    stat: (n, m) => `${n} splats・路線 ${m} m`, point: (i, n) => `${i} / ${n}`,
     credit: `作者 kennyfs・<a href="${REPO}" target="_blank" rel="noopener">GitHub 原始碼</a>`,
-    scenes: {},
+    scenes: {}, cells: null,
   },
   ja: {
     title: "3D Gaussian Splatting",
-    prev: "◀ ルート", next: "ルート ▶", reset: "スタート",
-    prevTip: "前の撮影地点 ([)", nextTip: "次の撮影地点 (])", resetTip: "スタート地点に戻る (0)", toggleTip: "パネルの表示／非表示 (H)",
-    speed: "速度", lang: "言語",
-    quality: "画質", qualities: { perf: "省電力", default: "標準", high: "高画質" },
-    move: "移動", moves: { fly: "飛行", collide: "飛行（壁あり）", walk: "歩行" },
-    helpDesktop: `画面をクリックするとマウスを固定、マウスで視点を動かします。${K("Esc")} で解除<br>${WASD} 前・左・後・右　${K("Space")} 上昇　${K("Shift")} 下降　${K("Ctrl")} または ${K("W")} を2回押すと加速<br>ホイール ズーム（中ボタンでリセット）　${K("F")} 全画面　${K("[")}${K("]")} 撮影ルートに沿って移動　${K("0")} スタート地点　${K("H")} パネルを隠す`,
-    helpTouch: "左半分をドラッグ：前後左右に移動　右半分をドラッグ：視点　⤒ ⤓ 上下<br>2本指でピンチ：ズーム（2本指で2回タップで元に戻す）　◀ ▶ 撮影ルートに沿って移動",
-    lockhint: `画面をクリックするとマウスを固定・${K("Esc")} で解除`,
-    fsHint: "画面をタップすると全画面表示",
-    loading: "読み込み中…", loadingScene: (n) => `${n} を読み込み中…`, preparing: "表示を準備中…",
-    stat: (n, m) => `${n} splats・ルート ${m} m`, point: (i, n) => `地点 ${i}/${n}`,
-    joyMove: "移動", joyLook: "視点",
-    credit: `作者 kennyfs・<a href="${REPO}" target="_blank" rel="noopener">GitHub（ソースコード）</a>`,
-    scenes: {},
+    menu: "メニュー", close: "閉じる", help: "操作方法", start: "見学を始める",
+    scene: "シーン", lang: "言語",
+    route: "撮影ルート", prev: "前の撮影地点", next: "次の撮影地点", reset: "スタート",
+    speed: "速度", exposure: "自動露出", sync: "タブ間の視点同期", lockCell: "エリアを固定", locked: (n) => `${n}・固定中`,
+    quality: "画質", qualities: { perf: "省電力", default: "標準", high: "高" },
+    move: "移動方法", moves: { fly: "飛行", collide: "壁で止まる", walk: "歩行" },
+    keyboard: "キーボード", mouse: "マウス",
+    keys: { move: "移動", fast: "2回押して長押しで加速", up: "上昇", down: "下降", look: "視点移動", route: "前後の撮影地点", reset: "スタートに戻る", exposure: "自動露出", full: "全画面", menu: "メニュー", help: "操作方法" },
+    mice: { click: "マウスを固定", move: "視点移動", wheel: "ズーム", middle: "ズームを戻す", esc: "固定を解除" },
+    acts: { click: "画面をクリック", move: "動かす", wheel: "ホイール", middle: "中ボタン" },
+    touch: { move: "ドラッグで移動", look: "ドラッグで視点移動", updown: "上下", pinch: "ピンチ", zoom: "ズーム", tap2: "2本指でダブルタップ", unzoom: "ズームを戻す" },
+    lockhint: "画面をクリックして開始", fsHint: "画面をタップして全画面表示",
+    loading: "読み込み中…", loadingScene: (n) => `${n}を読み込み中`, loadingRest: "ほかのエリアを読み込み中", preparing: "表示を準備中",
+    lost: "表示が中断されました。ページを再読み込みしてください",
+    stat: (n, m) => `${n} splats・ルート ${m} m`, point: (i, n) => `${i} / ${n}`,
+    credit: `制作 kennyfs・<a href="${REPO}" target="_blank" rel="noopener">GitHub（ソースコード）</a>`,
+    scenes: {}, cells: null,
   },
   en: {
     title: "3D Gaussian Splatting",
-    prev: "◀ Route", next: "Route ▶", reset: "Start",
-    prevTip: "Previous capture point ([)", nextTip: "Next capture point (])", resetTip: "Back to the start (0)", toggleTip: "Show / hide panel (H)",
-    speed: "Speed", lang: "Language",
-    quality: "Quality", qualities: { perf: "Battery saver", default: "Standard", high: "High" },
-    move: "Movement", moves: { fly: "Fly", collide: "Fly (solid walls)", walk: "Walk" },
-    helpDesktop: `Click the view to lock the mouse, then move it to look around; ${K("Esc")} releases it<br>${WASD} move　${K("Space")} up　${K("Shift")} down　${K("Ctrl")} or double-tap ${K("W")} to sprint<br>Wheel zooms (middle click resets)　${K("F")} fullscreen　${K("[")}${K("]")} jump along the capture route　${K("0")} start　${K("H")} hide panel`,
-    helpTouch: "Drag on the left half: move　Drag on the right half: look　⤒ ⤓ up / down<br>Pinch: zoom (double-tap with two fingers to reset)　◀ ▶ jump along the capture route",
-    lockhint: `Click the view to lock the mouse · ${K("Esc")} releases it`,
-    fsHint: "Tap the view for fullscreen",
-    loading: "Loading…", loadingScene: (n) => `Loading ${n}…`, preparing: "Preparing the view…",
-    stat: (n, m) => `${n} splats · route ${m} m`, point: (i, n) => `Point ${i}/${n}`,
-    joyMove: "Move", joyLook: "Look",
-    credit: `By kennyfs · <a href="${REPO}" target="_blank" rel="noopener">source on GitHub</a>`,
-    scenes: {},
+    menu: "Menu", close: "Close", help: "Controls", start: "Start exploring",
+    scene: "Scene", lang: "Language",
+    route: "Capture route", prev: "Previous capture point", next: "Next capture point", reset: "Start",
+    speed: "Speed", exposure: "Auto exposure", sync: "Sync tab views", lockCell: "Lock area", locked: (n) => `${n} (locked)`,
+    quality: "Quality", qualities: { perf: "Power saver", default: "Standard", high: "High" },
+    move: "Movement", moves: { fly: "Fly", collide: "Solid walls", walk: "Walk" },
+    keyboard: "Keyboard", mouse: "Mouse",
+    keys: { move: "Move", fast: "Double-tap and hold to speed up", up: "Up", down: "Down", look: "Look", route: "Previous / next capture point", reset: "Back to start", exposure: "Auto exposure", full: "Fullscreen", menu: "Menu", help: "Controls" },
+    mice: { click: "Lock mouse", move: "Look", wheel: "Zoom", middle: "Reset zoom", esc: "Unlock mouse" },
+    acts: { click: "Click", move: "Move", wheel: "Wheel", middle: "Middle button" },
+    touch: { move: "Drag to move", look: "Drag to look", updown: "Up / down", pinch: "Pinch", zoom: "Zoom", tap2: "Two-finger double-tap", unzoom: "Reset zoom" },
+    lockhint: "Click to start", fsHint: "Tap for fullscreen",
+    loading: "Loading…", loadingScene: (n) => `Loading ${n}`, loadingRest: "Loading other areas", preparing: "Preparing view",
+    lost: "Display interrupted. Please reload the page.",
+    stat: (n, m) => `${n} splats · ${m} m route`, point: (i, n) => `${i} / ${n}`,
+    credit: `By kennyfs · <a href="${REPO}" target="_blank" rel="noopener">Source on GitHub</a>`,
+    scenes: {}, cells: null,
   },
 };
 

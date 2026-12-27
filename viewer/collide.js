@@ -11,7 +11,7 @@
 // the entrance, 2.0 m none; --voxel-carve filled the upper floor, which a 1.6 m capsule cannot reach up the spiral
 // stair. "flip": true would read a grid mirrored as (-x, -y, z), as PlayCanvas' frame is.
 import * as THREE from "three";
-import { loadVoxelCollision } from "./voxel.js?v=12030239";
+import { loadVoxelCollision } from "./voxel.js?v=12270100";
 
 const RADIUS = 0.2;          // the camera's collision sphere in metres (SuperSplat's fly camera uses the same)
 const TELEPORT_M = 3;        // a jump this long in one tick is a jump to a waypoint or a new start: no sweep
@@ -50,7 +50,7 @@ export class Collider {
   // Distance from p down to the floor, or null when there is none within reach. A splat floor is thin and has holes a
   // voxel or two wide, and one ray through such a hole finds the storey below (on m0c08, 18 of 58 route legs were
   // blocked that way). The highest of several rays is no better: it stands on the edge of a table beside the camera
-  // (15 legs blocked). So cast nine rays over the camera's footprint and take the median: holes and furniture edges are
+  // (15 legs blocked). So cast 17 rays over the camera's footprint and take the median: holes and furniture edges are
   // both a minority of the rays. A ray that finds nothing counts as the deepest.
   _floor(p) {
     const s = this.s, hs = this.hs;
@@ -70,13 +70,16 @@ export class Collider {
     if (h !== null && h >= EYE_RANGE_M[0] && h <= EYE_RANGE_M[1]) this.eye = h;
     // A pose over a hole in the floor data finds a floor far below or none: assume it is at eye height instead.
     this.floorY = pos.y - (h !== null && h <= EYE_RANGE_M[1] ? h : this.eye); this.floorS = this.floorT = this.floorY; this.devM = 0; this.devSide = 0;
-    this.from.copy(pos); this.has = true;
+    this.from.copy(pos); this.has = true; this.rest = false;
   }
 
   // Call once per tick after the controls moved the camera. Returns true when it changed the camera's position.
   apply(camera, dt, walk) {
     const pos = camera.position;
     if (!this.has || pos.distanceTo(this.from) > TELEPORT_M) { this.stand(pos); return false; }
+    // Standing still, with nothing left to settle: skip the wall test and the floor rays.
+    if (this.rest && pos.equals(this.from) && walk === this.walked && (!walk || Math.abs((this.floorT ?? 0) - (this.floorS ?? 0)) < 1e-4)) return false;
+    this.walked = walk;
     const before = this.p.copy(pos);
     // Sweep from the last corrected position towards where the controls put the camera, pushing out of walls at each
     // step; sliding along a wall falls out of the push-out, which only removes the part of the motion into the wall.
@@ -123,6 +126,7 @@ export class Collider {
       }
       this._push(pos);
     }
+    this.rest = pos.equals(before) && before.equals(this.from);   // neither the controls nor this moved the camera
     this.from.copy(pos);
     return !pos.equals(before);
   }

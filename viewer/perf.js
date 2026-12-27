@@ -9,10 +9,10 @@
 import * as THREE from "three";
 
 const CSS = `
-.perf { position:fixed; right:12px; top:60px; z-index:12; pointer-events:none; white-space:pre; text-align:left;
+.perf { position:fixed; left:12px; bottom:12px; z-index:12; pointer-events:none; white-space:pre; text-align:left;
   font:11px/1.35 ui-monospace,Menlo,Consolas,monospace; color:#d8f5c0; background:rgba(10,12,10,.72);
   border:1px solid rgba(255,255,255,.14); border-radius:8px; padding:6px 8px; max-width:calc(100vw - 24px); overflow:hidden; }
-@media (max-width: 700px) { .perf { right:auto; top:auto; left:12px; bottom:calc(70px + env(safe-area-inset-bottom)); } } /* clear of the panel on a phone */
+@media (max-width: 700px), (pointer: coarse) { .perf { bottom:calc(70px + env(safe-area-inset-bottom)); } } /* clear of the hints of the two halves */
 `;
 const BENCH_SPEED = 1.5;       // m/s, the viewer's default walking speed (?bspeed= sets it; the owner tests at 6)
 const LOOK_AHEAD_M = 2;        // the bench camera looks at the point this far ahead on the route
@@ -53,7 +53,7 @@ export class Perf {
     const dbg = gl.getExtension("WEBGL_debug_renderer_info");
     this.gpuName = dbg ? gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) : "";
     // ?sp=name:value,... sets numeric SparkRenderer properties (maxStdDev, coneFoveate, ...) for tuning runs.
-    for (const kv of (params.get("sp") ?? "").split(",")) { const [k, v] = kv.split(":"); if (k && k in spark && isFinite(+v)) spark[k] = +v; }
+    for (const kv of (params.get("sp") ?? "").split(",")) { const [k, v] = kv.split(":"); if (k && k in spark && isFinite(+v)) spark[k] = +v; if (k === "maxStdDev") { frames.sdMove = 0; frames.sdStill = +v; } }
     if (this.debug || this.benchLabel) this._instrumentSpark();
     if (this.debug) this._initOverlay();
     if (this.benchLabel) this._initBench(params);
@@ -69,14 +69,15 @@ export class Perf {
     if (this.overlay && now - this.overlayWin.t0 >= 500) this._drawOverlay(now);
   }
 
-  // Renders one frame and measures it.
-  render(scene, camera) {
-    const gl = this.gl, ext = this.timerExt;
+  // Renders one frame (draw: the scene and the passes on the finished picture) and measures it. The GPU timer runs only
+  // when someone looks at its result.
+  render(draw) {
+    const gl = this.gl, ext = this.windows.length ? this.timerExt : null;
     let q = null;
     if (ext && !this.activeQuery && this.pending.length < 8) { q = gl.createQuery(); gl.beginQuery(ext.TIME_ELAPSED_EXT, q); this.activeQuery = q; }
-    this.renderer.render(scene, camera);
+    draw();
     if (q) { gl.endQuery(ext.TIME_ELAPSED_EXT); this.activeQuery = null; this.pending.push(q); }
-    const cpu = performance.now() - this.tickStart, n = this.spark.activeSplats, c = this.renderer.domElement, mpx = (c.width * c.height) / 1e6;
+    const cpu = performance.now() - this.tickStart, n = (this.frames.vis?.n ?? this.spark.activeSplats), c = this.renderer.domElement, mpx = (c.width * c.height) / 1e6;
     for (const w of this.windows) { w.renders++; w.cpu.push(cpu); w.splats.push(n); w.mpx.push(mpx); }
   }
 
@@ -104,6 +105,9 @@ export class Perf {
     try { new PerformanceObserver((l) => { for (const e of l.getEntries()) note("longtask", e.duration); }).observe({ type: "longtask" }); } catch { /* not supported */ }
   }
 
+  // vis.js: one step for every new order (the time is the worker's, not the page's).
+  orderDone(ms) { for (const w of this.windows) w.step("order", ms); }
+
   _addWindow() { const w = new Window(); this.windows.push(w); return w; }
 
   info() {
@@ -128,7 +132,7 @@ export class Perf {
       `tick ${s.tickFps.toFixed(0)}/s  render ${s.renderFps.toFixed(0)}/s`,
       `dt ${s.dtP50} ms  p95 ${s.dtP95}  max ${s.dtMax}`,
       `cpu ${s.cpuMs} ms  gpu ${s.gpuMs ?? "n/a"} ms`,
-      `splats ${M(this.spark.activeSplats)} / ${M(i.loaded)}  (LoD ${M(i.lodTarget)})`,
+      `splats ${M((this.frames.vis?.n ?? this.spark.activeSplats))} / ${M(i.loaded)}${this.frames.vis ? `  (level ${this.frames.vis.stats.level ?? "-"})` : `  (LoD ${M(i.lodTarget)})`}`,
       ...Object.entries(s.steps).map(([k, v]) => `${k.padEnd(8)} ${String(v.n * 2).padStart(3)}/s  ${v.avg} ms  max ${v.max}`),
       `canvas ${i.canvas[0]}x${i.canvas[1]}  ratio ${i.pixelRatio} (dpr ${i.dpr})`,
       `moving: ratio ${this.frames.moveRatio}  cap ${i.fpsCap || "-"} fps`,
@@ -181,7 +185,7 @@ export class Perf {
     if (b.phase === "load") {
       // Start when every part that will load has loaded and Spark's drawn splat count has been steady for 3 s
       // (the LoD tree is built after the file arrives, and the first frames draw a growing subset).
-      const parts = this.getParts(), n = this.spark.activeSplats;
+      const parts = this.getParts(), n = (this.frames.vis?.n ?? this.spark.activeSplats);
       const ready = parts.length && !parts.some((p) => p.state === 1) && parts.some((p) => p.state === 2) && n > 0;
       if (!ready || Math.abs(n - b.lastSplats) > 0.01 * n) { b.stableSince = now; b.lastSplats = n; }
       if (now - b.stableSince < 3000) return;

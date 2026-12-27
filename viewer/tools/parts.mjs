@@ -11,6 +11,7 @@ p.on("requestfailed", (r) => console.log("[requestfailed]", r.url()));
 let reqs = 0; p.on("request", (r) => { if (r.url().endsWith(".spz")) reqs++; });
 const st = async (tag, pos) => { const d = await p.evaluate((q) => window.viewerDebug(q), pos ?? null);
   console.log(tag.padEnd(22), "|", d.parts.map((q) => `${q.url.match(/_(\d+)\.spz/)?.[1] ?? "-"}:s${q.state},d${q.d}`).join(" "), "| spz requests", reqs, "|", await p.evaluate(() => document.getElementById("stat").textContent)); };
+await p.addInitScript(() => { try { localStorage.setItem("help", "1"); } catch { /* no storage */ } }); // not the first visit: no help dialog
 await p.goto(url, { waitUntil: "load" });
 await p.waitForTimeout(12000); await st("start");
 for (const s of path.split(";").filter(Boolean)) { const pos = s.split(",").map(Number); await p.evaluate((q) => window.viewerDebug(q), pos); await p.waitForTimeout(7000); await st("at " + s); }

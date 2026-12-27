@@ -12,6 +12,9 @@
 //   start of a tick the previous frame is normally done.
 // Quality presets (?q=perf|default|high, the panel's selector) choose the numbers; ?fps=, ?pr=, ?lodn=, ?sortms= override
 // single values and ?always=1 restores rendering every tick, for comparisons. ?lodms= sets the LoD interval.
+// - Splat size while moving (touch devices): every splat is drawn as a quad out to maxStdDev standard deviations, 2.83 by
+//   Spark's default. 2.4 while moving takes 28 % off the area to blend and drops only the faint rim (below 6 % of a splat's
+//   opacity); the frame that stays is drawn at full size, as with the resolution. ?msd= sets the moving value, 0 = off.
 import * as THREE from "three";
 
 const STILL_MS = 250;      // the camera counts as still after this long without a change
@@ -20,6 +23,7 @@ const RETRY_MS = 60000;    // a step that overloaded the device is not tried aga
 const HITCH = 3;           // a gap of this many frame intervals is a visible jump in the motion (a stutter)
 const HITCH_SECONDS = 2;   // seconds with a stutter, among the last HITCH_WINDOW seconds of motion, that lower the cap
 const HITCH_WINDOW = 5;
+const PBO_KEEP = 4;        // readback buffers kept for the next sort
 const HEAVY_LOSS = 0.25;   // share of the moving time lost to late frames above which a lower frame-rate cap is the better picture
 const PRESETS = {
   // fps: cap while moving (0 = the display's refresh rate). min..move: range of the pixel ratio while moving; it starts at `start` and adapts.
@@ -37,8 +41,8 @@ const PRESETS = {
   // low LoD targets. They only matter where LoD is on: the page turns it off for small scenes on touch devices
   // (index.html, LOD_FREE_SPLATS), where all splats are drawn for less power than these targets cost.
   touch: {
-    perf:    { fps: 30, min: 0.5, start: 1, move: 1, still: 2, side: 1080, lod: 0.25, shrink: true, sortMs: 200, lodMs: 1000 },
-    default: { fps: 0, min: 0.75, start: 1, move: 1.5, still: 2, side: 1080, lod: 0.4, shrink: true, sortMs: 150, lodMs: 700 },
+    perf:    { fps: 30, min: 0.5, start: 1, move: 1, still: 2, side: 1080, lod: 0.25, shrink: true, sortMs: 200, lodMs: 1000, msd: 2.4 },
+    default: { fps: 0, min: 0.75, start: 1, move: 1.5, still: 2, side: 1080, lod: 0.4, shrink: true, sortMs: 150, lodMs: 700, msd: 2.4 },
     high:    { fps: 0, min: 1, start: 1.5, move: 2, still: 3, side: 1440, lod: null, shrink: false, sortMs: 100, lodMs: 500 },
   },
   desktop: {
@@ -46,6 +50,15 @@ const PRESETS = {
     default: { fps: 0, min: 0.75, start: 2, move: 2, still: 2, side: 2160, lod: null, shrink: false, sortMs: 0, lodMs: 0 },
     high:    { fps: 0, min: 1, start: 2, move: 2, still: 2, side: 4320, lod: null, shrink: false, sortMs: 0, lodMs: 0 },
   },
+};
+// With vis.js (scenes with visibility lists) every splat drawn is an original one and there are few of them, so these replace the
+// numbers above: vmove, vstill = level of the lists while moving and for the frame that stays (2: splats that fill >= 3 px of the
+// picture, 1: >= 1 px). The battery saver's still frame is as sharp as the others'.
+const VIS = {
+  // Pixel 10, walking, power of the chip: battery saver 1.63 W at ratio 1, 1.78 at 1.5, 2.02 at 2 (Spark at ratio 1: 2.88);
+  // standard, 60 fps at 1.5: 2.60 W (Spark, 30 fps: 4.38). So motion is sharper than with Spark and the still frame has the screen's pixels.
+  touch: { perf: { vmove: 2, vstill: 1, start: 1.5, move: 1.5, still: 3 }, default: { vmove: 2, vstill: 1, start: 1.5, move: 2, still: 3 }, high: { vmove: 1, vstill: 1 } },
+  desktop: { perf: { vmove: 2, vstill: 1, still: 2 }, default: { vmove: 1, vstill: 1 }, high: { vmove: 1, vstill: 1 } },
 };
 export const QUALITIES = ["perf", "default", "high"];
 
@@ -65,13 +78,14 @@ export class Frames {
     this.pos = new THREE.Vector3(); this.quat = new THREE.Quaternion(); this.proj = new THREE.Matrix4();
     this.invalid = true; this.lastMove = -1e9; this.lastRender = -1e9; this.lastLod = -1e9; this.ratio = 0; this.moving = false;
     this.lastTick = 0; this.nominal = Infinity; this.dts = [];
-    this.readbacks = [];
+    this.readbacks = []; this.pbos = []; this.pool = params.get("pbo") !== "0";
+    this.sdStill = spark.maxStdDev; this.sdMove = 0; this.onInvalidate = null;
     if (params.get("rb") !== "0") this._deferReadback();
     this.setQuality(pickQuality(params));
   }
 
   setQuality(q) {
-    const p = PRESETS[this.touch ? "touch" : "desktop"][q], num = (k) => { const v = parseFloat(this.params.get(k)); return v >= 0 ? v : null; };
+    const dev = this.touch ? "touch" : "desktop", p = this.vis ? { ...PRESETS[dev][q], ...VIS[dev][q] } : PRESETS[dev][q], num = (k) => { const v = parseFloat(this.params.get(k)); return v >= 0 ? v : null; };
     this.quality = q;
     this.fps = num("fps") ?? p.fps; this.fpsFixed = num("fps") !== null;   // ?fps= pins the cap
     const pr = num("pr");
@@ -81,12 +95,15 @@ export class Frames {
     const lodn = num("lodn");
     this.spark.lodSplatCount = lodn ? lodn * 1e6 : p.lod ? p.lod * 1e6 : this.lodDefault;
     this.spark.minSortIntervalMs = num("sortms") ?? p.sortMs;
+    this.levels = { move: num("vmove") ?? p.vmove, still: num("vstill") ?? p.vstill };      // vis.js only
     this.lodMs = num("lodms") ?? p.lodMs;
+    this.sdMove = num("msd") ?? p.msd ?? 0;
+    if (!this.sdMove) this.spark.maxStdDev = this.sdStill;
     this.invalidate();
   }
 
   // The page calls this when the picture changed in a way neither the camera nor Spark shows.
-  invalidate() { this.invalid = true; }
+  invalidate() { this.invalid = true; this.onInvalidate?.(); }
 
   _ratioFor(cap) {
     const side = Math.max(1, Math.min(innerWidth, innerHeight));
@@ -109,8 +126,10 @@ export class Frames {
     const ratio = this._ratioFor(this.moving ? this.moveRatio : this.caps.still);
     // A sort that is wanted but neither running nor scheduled only starts from Spark's update, which runs when a frame
     // is rendered.
+    if (this.vis) return this._dueVis(now, moved, wasMoving, ratio);
     const sortWaits = spark.sortDirty && !spark.sorting && spark.sortTimeoutId === undefined;
-    const want = this.always || moved || this.invalid || ratio !== this.ratio || spark.dirty || sortWaits;
+    const sd = this.sdMove ? (this.moving ? this.sdMove : this.sdStill) : spark.maxStdDev;
+    const want = this.always || moved || this.invalid || ratio !== this.ratio || sd !== spark.maxStdDev || spark.dirty || sortWaits;
     if (!want) return false;
     // The cap applies to motion only: the frame after a stop and Spark's refinements should appear without delay.
     if (this.fps > 0 && this.moving && now - this.lastRender < 1000 / this.fps - 3) return false;
@@ -123,6 +142,7 @@ export class Frames {
       spark.lodRenderScale = ratio / this._ratioFor(this.caps.still);
       this.renderer.getDrawingBufferSize(spark.renderSize);
     }
+    spark.maxStdDev = sd;
     if (wasMoving && this.moving) this._adapt(now, now - this.lastRender);
     // Spark starts a LoD pass from every rendered frame whose view moved, and on a phone one pass keeps a worker
     // thread busy for 0.2-0.4 s: while moving that is a CPU core at 90 %. Let it start one only every lodMs.
@@ -132,6 +152,21 @@ export class Frames {
     this.invalid = false; this.lastRender = now;
     return true;
   }
+
+  // The same with vis.js: it asks for a frame itself (invalidate) when a new order has arrived.
+  _dueVis(now, moved, wasMoving, ratio) {
+    const level = this.moving ? this.levels.move : this.levels.still;
+    if (level !== this.vis.level) { this.vis.level = level; this.invalid = true; }
+    if (!(this.always || moved || this.invalid || ratio !== this.ratio)) return false;
+    if (this.fps > 0 && now - this.lastRender < 1000 / this.fps - 3) return false;
+    if (ratio !== this.ratio) { this.ratio = ratio; this.renderer.setPixelRatio(ratio); }
+    if (wasMoving && this.moving) this._adapt(now, now - this.lastRender);
+    const cam = this.camera; this.pos.copy(cam.position); this.quat.copy(cam.quaternion); this.proj.copy(cam.projectionMatrix);
+    this.invalid = false; this.lastRender = now;
+    return true;
+  }
+  // With a frame-rate cap a new order is only worth its work shortly before the next frame.
+  orderDue(now) { if (this.moving && this.vis.sent > this.lastRender) return false; return !(this.fps > 0) || !this.moving || now - this.lastRender >= 1000 / this.fps - 18; }
 
   _bucket() { this.bucket = { ms: 0, lost: 0 }; this.bad = 0; this.good = 0; this.heavy = 0; this.hitches = []; }
 
@@ -172,6 +207,13 @@ export class Frames {
     this.hitches.push(!!b.hitch); if (this.hitches.length > HITCH_WINDOW) this.hitches.shift();
     const rate = 1000 / interval, cap = rate > 66 ? 60 : rate > 33 ? 30 : 0;
     if (cap && !this.fpsFixed && this.hitches.filter(Boolean).length >= HITCH_SECONDS) {
+      // With vis.js a stutter comes from the number of splats, not from a readback: leave out the smallest ones before halving the rate.
+      // Then the resolution, down to 1 and past the steps that the screen's own ratio hides.
+      const low = this.vis ? STEPS.findLast((v) => v < this._ratioFor(this.moveRatio) - 0.01 && v >= Math.max(1, this.caps.min)) : 0;
+      if (this.vis && (this.levels.move < 2 || low)) {
+        if (this.levels.move < 2) this.levels.move = 2; else { this.failed.set(this.moveRatio, now); this.moveRatio = low; }
+        this.hitches = []; this.bad = 0; this.good = 0; this.heavy = 0; return;
+      }
       this.fps = cap; this.failed.clear(); this.hitches = []; this.bad = 0; this.good = 0; this.heavy = 0;
       return;
     }
@@ -187,6 +229,7 @@ export class Frames {
       else if (cap && !this.fpsFixed) { if (this.heavy >= 2) { this.fps = cap; this.failed.clear(); this.heavy = 0; } }
       // At the lowest resolution and 30 fps the per-splat work is what is left: draw fewer splats. This is not undone
       // either, because every change of the target costs a LoD pass and a sort.
+      else if (this.vis) this.levels.move = Math.min(2, this.levels.move + 1);
       else if (this.caps.shrink) this.spark.lodSplatCount = Math.max(2e5, 0.75 * (this.spark.lodSplatCount ?? this.spark.defaultSplatTarget()));
     } else if (this.good >= 6) {
       this.good = 0;
@@ -195,17 +238,19 @@ export class Frames {
     }
   }
 
-  // Replaces three's readRenderTargetPixelsAsync, which Spark uses to read splat depths for sorting. Same GL calls,
-  // but the blocking getBufferSubData runs in begin() instead of in a timer between two ticks.
+  // Replaces three's readRenderTargetPixelsAsync, which Spark uses to read splat depths for sorting (and the light meter,
+  // cells.js). Same GL calls, but the blocking getBufferSubData runs in begin() instead of in a timer between two ticks,
+  // and the buffers (up to 10 MB for each sort) are used again instead of made anew. ?pbo=0 makes new ones.
   _deferReadback() {
     const renderer = this.renderer, gl = renderer.getContext(), original = renderer.readRenderTargetPixelsAsync.bind(renderer);
     renderer.readRenderTargetPixelsAsync = (target, x, y, width, height, buffer, face, textureIndex = 0) => {
       const tex = target.textures[textureIndex], fb = renderer.properties.get(target).__webglFramebuffer;
       if (!fb || face !== undefined || tex.format !== THREE.RGBAFormat || tex.type !== THREE.UnsignedByteType) return original(target, x, y, width, height, buffer, face, textureIndex);
-      const current = renderer.getRenderTarget(), pbo = gl.createBuffer();
+      const current = renderer.getRenderTarget(), bytes = buffer.byteLength, k = this.pbos.findIndex((q) => q.bytes === bytes);
+      const pbo = k >= 0 ? this.pbos.splice(k, 1)[0].pbo : gl.createBuffer();
       renderer.state.bindFramebuffer(gl.FRAMEBUFFER, fb);
       gl.bindBuffer(gl.PIXEL_PACK_BUFFER, pbo);
-      gl.bufferData(gl.PIXEL_PACK_BUFFER, buffer.byteLength, gl.STREAM_READ);
+      if (k < 0) gl.bufferData(gl.PIXEL_PACK_BUFFER, bytes, gl.STREAM_READ);
       if (target.textures.length > 1) gl.readBuffer(gl.COLOR_ATTACHMENT0 + textureIndex);
       gl.readPixels(x, y, width, height, gl.RGBA, gl.UNSIGNED_BYTE, 0);
       gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
@@ -230,7 +275,9 @@ export class Frames {
       gl.bindBuffer(gl.PIXEL_PACK_BUFFER, r.pbo);
       gl.getBufferSubData(gl.PIXEL_PACK_BUFFER, 0, r.buffer);
       gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
-      gl.deleteBuffer(r.pbo); gl.deleteSync(r.sync);
+      gl.deleteSync(r.sync);
+      if (this.pool) this.pbos.push({ pbo: r.pbo, bytes: r.buffer.byteLength }); else gl.deleteBuffer(r.pbo);
+      while (this.pbos.length > PBO_KEEP) gl.deleteBuffer(this.pbos.shift().pbo);   // sizes of an earlier scene or splat count
       r.resolve(r.buffer);
       return false;
     });

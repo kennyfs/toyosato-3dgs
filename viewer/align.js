@@ -13,13 +13,13 @@ const TINT_CSS = ["#e66", "#6d6", "#79f", "#ee5", "#e6e", "#6ee"];
 const STEPS = { mm: [0.001, 0.005, 0.0005], cm: [0.01, 0.02, 0.001], dm: [0.1, 0.2, 0.01] }; // shift m, turn deg, scale
 
 export class Align {
-  constructor({ camera, frames, hud }) {
+  constructor({ camera, frames, slot, blocked }) {
+    this.blocked = blocked;
     this.camera = camera; this.frames = frames; this.cur = null; this.parts = []; this.st = null; this.mode = 0; this.step = "cm";
     this.el = document.createElement("div"); this.el.id = "align"; this.el.hidden = true;
-    this.el.style.cssText = "margin-top:8px;padding-top:8px;border-top:1px solid var(--line);font-size:12px";
-    hud.insertBefore(this.el, hud.querySelector("#help"));
+    this.el.style.cssText = "font-size:13px";
+    slot.append(this.el);
     addEventListener("keydown", (e) => this.key(e));
-    setInterval(() => this.showCam(), 400);
   }
   get on() { return !!this.cur?.align; }
   rb() { const a = THREE.MathUtils.degToRad(this.cur.align_angle ?? 24); return [Math.cos(a), Math.sin(a)]; }
@@ -34,7 +34,8 @@ export class Align {
 
   onScene(cur, parts) {
     this.cur = cur; this.parts = parts; this.mode = 0;
-    this.el.hidden = !this.on; if (!this.on) return;
+    clearInterval(this.timer); this.el.hidden = this.el.parentElement.hidden = !this.on; if (!this.on) return;
+    this.timer = setInterval(() => { if (!document.hidden) this.showCam(); }, 400);
     this.st = this.load() ?? { sel: parts[0]?.name, parts: {} };
     for (const p of parts) this.ps(p.name);
     this.render();
@@ -96,7 +97,7 @@ export class Align {
     if (this.parts.some((p) => p.state === 2 && !p._shown)) { for (const p of this.parts) p._shown = p.state === 2; this.render(); }
   }
   key(e) {
-    if (!this.on || e.target.tagName === "INPUT" || e.target.tagName === "SELECT" || e.ctrlKey || e.metaKey || e.altKey) return;
+    if (!this.on || this.blocked?.() || e.target.tagName === "INPUT" || e.target.tagName === "SELECT" || e.ctrlKey || e.metaKey || e.altKey) return;
     const q = this.ps(this.st.sel), [ds, dy, dk] = STEPS[this.step];
     const k = e.key.toLowerCase(), nudge = { i: ["du", ds], k: ["du", -ds], l: ["dv", ds], j: ["dv", -ds], u: ["dz", ds], o: ["dz", -ds], ".": ["yaw", dy], ",": ["yaw", -dy] }[k];
     if (nudge) { q[nudge[0]] = +(q[nudge[0]] + nudge[1]).toFixed(6); }
