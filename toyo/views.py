@@ -41,14 +41,14 @@ def rig_from_view(yaw_deg, pitch_deg):
 
 
 class ViewRig:
-    def __init__(self, size=1440, fov_deg=90.0, max_angle_deg=97.0, off=OFF):
+    def __init__(self, size=1440, fov_deg=90.0, max_angle_deg=97.0, off=OFF, calib_json=None):
         self.size = size
         self.f = size / 2 / np.tan(np.deg2rad(fov_deg) / 2)
         self.c = size / 2.0
-        self.lenses = load_rig()
+        self.lenses = load_rig(calib_json)
         self.defs = view_defs(off)
         self.max_angle = np.deg2rad(max_angle_deg)
-        self.maps, self.valid, self.R_rv, self.C = {}, {}, {}, {}
+        self.maps, self.valid, self.R_rv, self.C, self._rs = {}, {}, {}, {}, {}
         i = np.arange(size) + 0.5
         u, v = np.meshgrid(i, i)
         rays_view = np.stack([(u - self.c) / self.f, (v - self.c) / self.f, np.ones_like(u)], -1)
@@ -63,6 +63,31 @@ class ViewRig:
             self.valid[name] = valid
             self.R_rv[name] = R_rv
             self.C[name] = np.zeros(3) if li == 0 else np.array(lens.T, float)
+
+    def rs_maps(self, name, rows, R_rows, grid=16):
+        """maps[name] with the rotation during a rolling-shutter readout undone. R_rows[i] turns a direction in the rig at the
+        reference time into the rig at the time raw row rows[i] was exposed (osmo.RollingShutter.rows; rows evenly spaced).
+        The shift is smooth, so it is solved on every grid-th pixel and interpolated (error < 0.01 px)."""
+        lens = self.lenses[self.defs[name][0]]
+        if (name, grid) not in self._rs:
+            g = np.arange(0, self.size + grid, grid) + 0.5
+            u, v = np.meshgrid(g, g)
+            rays = np.stack([(u - self.c) / self.f, (v - self.c) / self.f, np.ones_like(u)], -1) @ self.R_rv[name].T
+            i = np.arange(self.size)
+            W = np.zeros((self.size, len(g)), np.float32)  # linear interpolation from the grid to the pixels
+            W[i, i // grid] = 1 - (i % grid) / grid
+            W[i, i // grid + 1] = (i % grid) / grid
+            self._rs[(name, grid)] = rays, lens.project(rays @ lens.R)[0], W
+        rays, uv0, W = self._rs[(name, grid)]
+        uv = uv0
+        for _ in range(4):  # the row a direction falls on decides its time, which decides the row
+            p = np.clip((uv[..., 1] - rows[0]) / (rows[1] - rows[0]), 0, len(rows) - 1.001)
+            k = p.astype(int)
+            w = (p - k)[..., None]
+            r = (1 - w) * np.einsum("...ij,...j->...i", R_rows[k], rays) + w * np.einsum("...ij,...j->...i", R_rows[k + 1], rays)
+            uv = lens.project(r @ lens.R)[0]
+        d = (uv - uv0).astype(np.float32)
+        return tuple(m + W @ d[..., j] @ W.T for j, m in enumerate(self.maps[name]))
 
     def cam_from_rig(self, name):
         R = self.R_rv[name].T

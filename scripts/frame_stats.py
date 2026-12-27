@@ -2,6 +2,8 @@
 """Per-frame stats for a segment: sharpness of each lens (low-res decode) + IMU motion at the frame time.
 Usage: frame_stats.py SEG OUT_JSON
 Sharpness = variance of Laplacian inside 0.8 x image circle, on a 720x720 gray decode.
+DJI Osmo 360: if $T/raw/osv/<SEG>.OSV exists it is used (streams 0/1); gyro = rotation speed from the fused attitude
+quaternions (deg/s), acc = the per-frame accelerometer (g -> m/s^2), so acc_std is coarser than on the ONE X2.
 """
 import json
 import os
@@ -16,21 +18,41 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 cv2.setNumThreads(2)
 seg, out = sys.argv[1], sys.argv[2]
 T = os.environ["T"]
-src = os.path.join(T, "raw", "insta360_videos")
-f00 = [f for f in os.listdir(src) if f.endswith(f"_00_{seg}.insv")][0]
-f00 = os.path.join(src, f00)
-f10 = f00.replace("_00_", "_10_")
-inv = {v["segment"]: v for v in json.load(open(site_file("data_inventory", "videos.json")))}
-num, den = map(int, inv[seg]["files"]["00"]["fps"].split("/"))
-fps = num / den
-nframes = min(inv[seg]["files"]["00"]["nb_frames"], inv[seg]["files"]["10"]["nb_frames"])
+osv = os.path.join(T, "raw", "osv", f"{seg}.OSV")
+if os.path.exists(osv):
+    f00 = f10 = osv
+    pr = json.loads(subprocess.run(["ffprobe", "-v", "error", "-show_streams", "-of", "json", osv],
+                                   capture_output=True, text=True, check=True).stdout)["streams"]
+    num, den = map(int, pr[0]["avg_frame_rate"].split("/"))
+    fps = num / den
+    nframes = min(int(pr[0]["nb_frames"]), int(pr[1]["nb_frames"]))
+    inputs, lab = ["-threads", "6", "-i", osv], ("0:0", "0:1")
+else:
+    src = os.path.join(T, "raw", "insta360_videos")
+    f00 = [f for f in os.listdir(src) if f.endswith(f"_00_{seg}.insv")][0]
+    f00 = os.path.join(src, f00)
+    f10 = f00.replace("_00_", "_10_")
+    inv = {v["segment"]: v for v in json.load(open(site_file("data_inventory", "videos.json")))}
+    if seg in inv:
+        num, den = map(int, inv[seg]["files"]["00"]["fps"].split("/"))
+        nframes = min(inv[seg]["files"]["00"]["nb_frames"], inv[seg]["files"]["10"]["nb_frames"])
+    else:  # segment not in the site inventory (e.g. a test set with its own $T): ask ffprobe
+        def _probe(f):
+            st = json.loads(subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_streams", "-of", "json", f],
+                                           capture_output=True, text=True, check=True).stdout)["streams"][0]
+            return st["avg_frame_rate"], int(st["nb_frames"])
+        (r0, n0), (r1, n1) = _probe(f00), _probe(f10)
+        num, den = map(int, r0.split("/"))
+        nframes = min(n0, n1)
+    fps = num / den
+    inputs, lab = ["-threads", "3", "-i", f00, "-threads", "3", "-i", f10], ("0:v", "1:v")
 
 S = 720
 yy, xx = np.mgrid[:S, :S]
 mask = ((xx - S / 2) ** 2 + (yy - S / 2) ** 2) < (0.8 * S / 2) ** 2
-cmd = ["ffmpeg", "-v", "error", "-threads", "3", "-i", f00, "-threads", "3", "-i", f10, "-filter_threads", "1",
+cmd = ["ffmpeg", "-v", "error", *inputs, "-filter_threads", "1",
        "-filter_complex_threads", "1", "-filter_complex",
-       f"[0:v]scale={S}:{S}:threads=1,format=gray[a];[1:v]scale={S}:{S}:threads=1,format=gray[b];[a][b]hstack",
+       f"[{lab[0]}]scale={S}:{S}:threads=1,format=gray[a];[{lab[1]}]scale={S}:{S}:threads=1,format=gray[b];[a][b]hstack",
        "-fps_mode", "passthrough", "-threads", "1", "-f", "rawvideo", "-pix_fmt", "gray", "-"]
 p = subprocess.Popen(cmd, stdout=subprocess.PIPE, bufsize=S * S * 2 * 4)
 sharp = []
@@ -53,10 +75,17 @@ p.wait()
 sharp = np.array(sharp)[:nframes]
 diff = np.array(diff)[:nframes]
 
-imu = telemetry_parser.Parser(f00).normalized_imu()
-it = np.array([s["timestamp_ms"] for s in imu]) / 1000.0
-acc = np.array([s["accl"] for s in imu])
-gyr = np.array([s["gyro"] for s in imu])
+if f00.endswith(".OSV"):
+    from toyo.osmo import rotation_speed
+    spd, accg = rotation_speed(f00)
+    it = np.arange(len(spd)) / fps
+    acc = accg * 9.81
+    gyr = spd[:, None]  # magnitude only; norm below keeps it
+else:
+    imu = telemetry_parser.Parser(f00).normalized_imu()
+    it = np.array([s["timestamp_ms"] for s in imu]) / 1000.0
+    acc = np.array([s["accl"] for s in imu])
+    gyr = np.array([s["gyro"] for s in imu])
 ft = np.arange(len(sharp)) / fps
 acc_std, gyro_mag = [], []
 for t in ft:

@@ -3,6 +3,11 @@
 Usage: render_views.py SEG FRAMES_JSON OUT_DIR [--views L0C,L0L,...] [--size 1440] [--quality 92]
 FRAMES_JSON: {"SEG": [frame indices]}. Writes OUT_DIR/images/<VIEW>/<SEG>_<n:06d>.jpg and OUT_DIR/valid/<VIEW>.png
 Decodes _00_ and _10_ in lockstep with PyAV (frame i pairs with frame i, verified).
+DJI Osmo 360: if $T/raw/osv/<SEG>.OSV exists, its video streams 0 (operator side = L0) and 1 (forward = L1) are used,
+with the lens model from $T/raw/osv/<SEG>.calib.json (scripts/osv_calib.py).
+--rs (Osmo 360 only) undoes the camera's rotation during the 18.3 ms readout with the attitude samples in the file: every view
+shows the attitude of the middle row's time. The part from walking stays. Poses solved from pictures without --rs have taken up
+part of the distortion, so use --rs for the SfM pictures and the training pictures alike.
 """
 import argparse
 import json
@@ -28,19 +33,31 @@ ap.add_argument("--quality", type=int, default=92)
 ap.add_argument("--dec_threads", type=int, default=3, help="decoder threads per lens")
 ap.add_argument("--cv_threads", type=int, default=2)
 ap.add_argument("--chunk", default="0/1", help="i/n: render only the i-th of n contiguous parts (seeks; run n processes in parallel)")
+ap.add_argument("--rs", action="store_true", help="undo the rotation during the rolling-shutter readout (Osmo 360 only)")
 a = ap.parse_args()
 cv2.setNumThreads(a.cv_threads)
 
 T = os.environ["T"]
-src = os.path.join(T, "raw", "insta360_videos")
-f00 = os.path.join(src, [f for f in os.listdir(src) if f.endswith(f"_00_{a.seg}.insv")][0])
-f10 = f00.replace("_00_", "_10_")
+osv = os.path.join(T, "raw", "osv", f"{a.seg}.OSV")
+if os.path.exists(osv):
+    f00, f10, sidx, calib = osv, osv, (0, 1), os.path.join(T, "raw", "osv", f"{a.seg}.calib.json")
+else:
+    src = os.path.join(T, "raw", "insta360_videos")
+    f00 = os.path.join(src, [f for f in os.listdir(src) if f.endswith(f"_00_{a.seg}.insv")][0])
+    f10, sidx, calib = f00.replace("_00_", "_10_"), (0, 0), None
+if a.rs and calib is None:
+    sys.exit("--rs needs an Osmo 360 .OSV")
 want = sorted(set(json.load(open(a.frames_json))[a.seg]))
 ci, cn = map(int, a.chunk.split("/"))
 want = [int(x) for x in np.array_split(np.array(want, dtype=int), cn)[ci]]
 views = a.views.split(",")
 wantset = set(want)
-vr = ViewRig(size=a.size)
+vr = ViewRig(size=a.size, calib_json=calib)
+rs = None
+if a.rs:
+    from toyo.osmo import RollingShutter
+    rs = RollingShutter(osv)
+    print(f"{a.seg}: rolling shutter {rs.readout_ms:.2f} ms, rotation undone", flush=True)
 for v in views:
     os.makedirs(os.path.join(a.out, "images", v), exist_ok=True)
 os.makedirs(os.path.join(a.out, "valid"), exist_ok=True)
@@ -50,20 +67,20 @@ for v in views:
         cv2.imwrite(p, vr.valid[v].astype(np.uint8) * 255)
 
 
-def open_stream(f):
+def open_stream(f, k):
     c = av.open(f)
-    s = c.streams.video[0]
+    s = c.streams.video[k]
     s.thread_type = "AUTO"
     s.codec_context.thread_count = a.dec_threads
     return c, c.decode(s)
 
 
-c0, d0 = open_stream(f00)
-c1, d1 = open_stream(f10)
-fps = float(c0.streams.video[0].average_rate)
+c0, d0 = open_stream(f00, sidx[0])
+c1, d1 = open_stream(f10, sidx[1])
+fps = float(c0.streams.video[sidx[0]].average_rate)
 if want and want[0] > 0:  # seek both lenses to the keyframe at or before the chunk start; pair frames by pts
-    for c in (c0, c1):
-        st = c.streams.video[0]
+    for c, k in ((c0, sidx[0]), (c1, sidx[1])):
+        st = c.streams.video[k]
         c.seek(int(max(0.0, want[0] / fps - 1.0) / st.time_base), stream=st, backward=True)
 t0 = time.time()
 done = 0
@@ -82,9 +99,10 @@ for fr0 in d0:
         continue
     ims = (fr0.to_ndarray(format="bgr24"), fr1.to_ndarray(format="bgr24"))
     name = f"{a.seg}_{n:06d}.jpg"
+    rows = rs.rows(n) if rs else None
     for v in views:
         li = vr.defs[v][0]
-        mx, my = vr.maps[v]
+        mx, my = vr.rs_maps(v, *rows) if rs else vr.maps[v]
         out = cv2.remap(ims[li], mx, my, cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT)
         out[~vr.valid[v]] = 0
         cv2.imwrite(os.path.join(a.out, "images", v, name), out, [cv2.IMWRITE_JPEG_QUALITY, a.quality])

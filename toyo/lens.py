@@ -67,5 +67,8 @@ class MeiLens:
 def load_rig(calib_json=None):
     calib_json = calib_json or site_file("data_inventory", "lens_calib.json")
     c = json.load(open(calib_json))
+    if c.get("kind") == "osmo360":  # per-file calibration written by scripts/osv_calib.py
+        from .osmo import rig_from_calib
+        return rig_from_calib(c)
     cams = c["calib"]["Rig"]["projection"]["kind"]["Rig"]["cameras"]
     return [MeiLens(cams[0]), MeiLens(cams[1])]
