@@ -44,7 +44,7 @@ B=/content/spirula/src/build_vulkan/spirula
   $B train 3dgs --data $D --data-format nerfstudio --output-dir-prefix $D/outputs --output-dir-name run $RES --steps-per-save ${SAVE:-500} \
      --num-iterations $STEPS --cap-max $CAP --mask-mode ${MASK_MODE:-ignore} --scene-center none \
      --disable-viewer 1 --keep-viewer-alive 0 $SKYF ${SP_EXTRA:-} --lang en 2>&1 | tr '\r' '\n' | grep -vE "^\s*$" \
-     | awk 'NR%200==1 || /rror|nan|NaN|psnr|PSNR|aved|xport|one|ailed/'
+     | sed -unE '1~200{p;b}; /rror|nan|NaN|psnr|PSNR|aved|xport|one|ailed/p'
   echo "TRAIN_RC=${PIPESTATUS[0]} train $(( $(date +%s)-t ))s"
   PLY=$D/outputs/run/run.ply; [ -f $PLY ] || PLY=$(find $D/outputs -name "*.ply" -size +10M | sort | tail -1); echo "PLY=$PLY"
   [ -f "$PLY" ] || { echo "NO_PLY: training failed, skipping post steps"; exit 1; }

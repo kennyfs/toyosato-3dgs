@@ -7,14 +7,14 @@
 set -uo pipefail
 S=$1; JOB=$2; shift 2
 cd "$(dirname "$0")/.." && . ./env.sh
-U=$T/colab_upload; mkdir -p "$U"
+U=$T/colab_upload/$S; mkdir -p "$U"   # per session: two launches at the same time must not share launch.sh and code.tar
 printf 'SITE=%s\nGD=%s\nWS_SSH=%s\n' "$SITE" "$GD" "${WS_SSH:?set WS_SSH in local.env}" > "$U/vm.env"
 { echo 'set -a; . /content/code/vm.env; set +a'
   for kv in "$@"; do printf 'export %q=%q\n' "${kv%%=*}" "${kv#*=}"; done
   printf 'bash /content/code/%q\n' "$JOB"; } > "$U/launch.sh"
-tar cf "$U/code.tar" --exclude='*/local.env' --exclude='*/photos.csv' --exclude='sites/*/notes' toyo scripts colab "sites/$SITE" -C "$U" vm.env launch.sh
+tar cf "$U/code.tar" --exclude='*/local.env' --exclude='*/photos.csv' --exclude='sites/*/notes' toyo scripts colab viewer/tools "sites/$SITE" -C "$U" vm.env launch.sh
 [ "${DRY_RUN:-0}" = 1 ] && { echo "dry run: $U/code.tar"; exit 0; }
 for f in "$RCLONE_CONFIG:/content/rclone.conf" "$XFER_KEY:/content/xfer_key" "$U/code.tar:/content/code.tar"; do
   scripts/colabw upload -s "$S" "${f%%:*}" "${f##*:}" 2>&1 | tail -1
 done
-printf 'import subprocess\nsubprocess.Popen("rm -rf /content/code && mkdir -p /content/code && tar xf /content/code.tar -C /content/code && nohup bash /content/code/launch.sh > /dev/null 2>&1 &", shell=True)\nprint("launched %s")\n' "$JOB" | scripts/colabw exec -s "$S" --timeout 60 2>&1 | tail -1
+printf 'import subprocess\nsubprocess.Popen("rm -rf /content/code && mkdir -p /content/code && tar xf /content/code.tar -C /content/code && nohup bash /content/code/launch.sh > /dev/null 2>&1 &", shell=True)\nprint("launched %s")\n' "$JOB" | timeout 120 scripts/colabw exec -s "$S" --timeout 60 2>&1 | tail -1

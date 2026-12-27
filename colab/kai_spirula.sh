@@ -44,7 +44,7 @@ echo "images $(find -L $D/images -name '*.jpg' | wc -l), masks $(find -L $D/mask
 el data
 $B train 3dgs --data $D --data-format nerfstudio --output-dir-prefix $D/outputs --output-dir-name run \
    --num-iterations ${STEPS:-12000} --cap-max ${CAP:-4000000} --mask-mode ignore --scene-center none ${EXTRA:-} --lang en 2>&1 \
-   | tr '\r' '\n' | grep -vE "^\s*$" | awk 'NR%200==1 || /rror|nan|NaN|psnr|PSNR|saved|Saved|xport|done|Done|ailed|emory/'
+   | tr '\r' '\n' | grep -vE "^\s*$" | sed -unE '1~200{p;b}; /rror|nan|NaN|psnr|PSNR|saved|Saved|xport|done|Done|ailed|emory/p'
 echo "train rc=${PIPESTATUS[0]}"; el train
 PLY=$(find $D/outputs -name "*.ply" -size +10M | sort | tail -1); echo PLY=$PLY
 cd /content/code

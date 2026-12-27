@@ -36,7 +36,7 @@ for V in ${VARIANTS:-A B}; do
      --num-iterations $STEPS --cap-max $CAP --mask-mode ignore --scene-center none \
      --background-transparency-suppression random --steps-per-save 100000 --disable-viewer 1 --keep-viewer-alive 0 \
      ${SP_EXTRA:-} --lang en 2>&1 | tr '\r' '\n' | grep -vE "^\s*$" \
-     | awk 'NR%40==1 || /rror|nan|NaN|aved|xport|omplete|ailed|emory/ {print; fflush()}' > $TL
+     | sed -unE '1~40{p;b}; /rror|nan|NaN|aved|xport|omplete|ailed|emory/p' > $TL
   echo "[$V TRAIN_RC=${PIPESTATUS[0]} $(date +%T)]"; tail -2 $TL
   PLY=$R/$V/run.ply; [ -s $PLY ] || PLY=$(find $R/$V -name "*.ply" -size +1M | sort | tail -1)
   [ -s "$PLY" ] || { echo "NO_PLY $V"; continue; }
