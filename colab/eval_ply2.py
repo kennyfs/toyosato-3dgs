@@ -19,6 +19,11 @@ ap.add_argument("--save_every", type=int, default=10)
 ap.add_argument("--floor_z", type=float, default=None); ap.add_argument("--box", default="")
 ap.add_argument("--below", type=float, default=0.2, help="a pixel counts as below the floor if its surface z < floor_z - this")
 ap.add_argument("--no_lpips", action="store_true")
+ap.add_argument("--light", default="", help="compare models trained on differently converted photos: the render is taken back to light (XM = shoulder "
+                "range of its photos' tone curve, or lin = trained in linear light, or srgb = no tone curve), brought to the photo's exposure (one gain a channel) and coded in "
+                "sRGB; pixels blown in the photo are left out. The holdout photos must be plain sRGB of light")
+ap.add_argument("--tone", action="store_true", help="compare models whose photos were converted differently, whatever the conversion: before scoring, each render's channels "
+                "go through the rising curve that fits them best to the photo (medians of 48 equal-count bins), so only structure and local colour count")
 a = ap.parse_args()
 dev = "cuda"
 f = open(a.ply, "rb"); h = b""
@@ -58,6 +63,14 @@ def grad_energy(im, m):
     gx = tF.conv2d(gp, _sx.view(1, 1, 3, 3)); gy = tF.conv2d(gp, _sx.t().contiguous().view(1, 1, 3, 3))
     return float((gx * gx + gy * gy)[0, 0][m].mean())
 
+def to_light(v):
+    if a.light == "lin": return v.clamp(min=0)
+    if a.light == "srgb": v = v.clamp(min=0); return torch.where(v > .04045, ((v + .055) / 1.055) ** 2.4, v / 12.92)
+    xm, a0 = float(a.light), .4; k = 3.0
+    for _ in range(300): k = np.log(1 + k * (xm - a0)) / (1 - a0)
+    v = v.clamp(0, 1); y = torch.where(v > .04045, ((v + .055) / 1.055) ** 2.4, v / 12.92)
+    return torch.where(y > a0, a0 + (torch.exp((y - a0) / (1 - a0) * np.log1p(k * (xm - a0))) - 1) / k, y)
+def coded(x): return torch.where(x > .0031308, 1.055 * x.clamp(min=1e-6) ** (1 / 2.4) - .055, x * 12.92).clamp(0, 1)
 H = json.load(open(a.holdout)); res = []
 if a.save_dir: os.makedirs(a.save_dir, exist_ok=True)
 for i, fr in enumerate(H["frames"]):
@@ -73,6 +86,16 @@ for i, fr in enumerate(H["frames"]):
         mk = np.asarray(Image.open(os.path.join(a.root, fr["mask_path"])), np.uint8)
         # segment masks (sky 128-250, Spirula segment_and_ignore): the skybox is not drawn here, so score only the kept pixels
         m = torch.tensor(mk > 250 if ((mk > 127) & (mk < 251)).any() else mk > 127, device=dev)
+        if a.light:
+            m &= gt.max(-1).values < .98; l = to_light(out[0, ..., :3]); gl = torch.where(gt > .04045, ((gt + .055) / 1.055) ** 2.4, gt / 12.92)
+            ok = m[..., None] & (gt > .1) & (gt < .95) & (l > 1e-4); gain = torch.stack([(gl[..., c] / l[..., c].clamp(min=1e-6))[ok[..., c]].median() if int(ok[..., c].sum()) > 500 else torch.tensor(1., device=dev) for c in range(3)]); pr = coded(l * gain)
+        if a.tone and int(m.sum()) > 5000:
+            raw = out[0, ..., :3].clamp(min=0); pr = torch.empty_like(raw)
+            for c in range(3):
+                x, y = raw[..., c][m], gt[..., c][m]; o = torch.argsort(x); nb = 48; q = len(o) // nb
+                xb = x[o[:q * nb]].view(nb, q).median(1).values.double(); yb = torch.cummax(y[o[:q * nb]].view(nb, q).median(1).values.double(), 0).values
+                xb = xb + torch.arange(nb, device=dev) * 1e-7; v = raw[..., c].double(); j = torch.searchsorted(xb, v.contiguous()).clamp(1, nb - 1)
+                w = (v - xb[j - 1]) / (xb[j] - xb[j - 1]); pr[..., c] = (yb[j - 1] + w.clamp(-1, 2) * (yb[j] - yb[j - 1])).clamp(0, 1).float()
         if int(m.sum()) < 100: continue                                      # (almost) fully masked view
         mse = ((pr - gt) ** 2)[m].mean()
         P = torch.cat([pr[m], torch.ones(int(m.sum()), 1, device=dev)], 1).double(); G = gt[m].double()

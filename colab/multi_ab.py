@@ -1,7 +1,7 @@
 """Several Spirula trainings on ONE Colab GPU, side by side as long as that raises the total speed (run by colab/multi_ab.sh).
 Env: SET, REF (exterior | interior | library: the good run whose settings each arm is compared with, ref_configs/), JOBS (lines NAME|STEPS|CAP|TAR|EXTRA FLAGS; TAR = file name under drive/work/$SET/, or several joined by "+", e.g. photos+masks; the start points are $SITE/$SET/points_NAME.ply when that exists, else points.ply), BG_FLAGS, MAXP (0 = by GPU), HOLD_MIN (wait this long for more lines in
 /content/queue.txt when the queue is empty). Each tar goes to its own folder and an arm starts as soon as its tar is there. Results: $SITE/${SET}_out/NAME/ on the workstation.
-A line whose settings differ from REF in a way it does not declare (6th field, see queue_check.py) is not started.
+A line whose settings differ from REF in a way it does not declare (6th field, see queue_check.py) is not started. @TAG among the flags runs the build in /content/spfast/TAG (spfast_pkg.sh) instead of the Vulkan one; %FOLDER goes on from the checkpoint in that folder of the VM (config.json, run.json, scene_transform.json and the .tar of a run of the same name).
 Names in /content/cancel.txt (one per line) are cancelled: a waiting line is dropped, a running training is ended by this program, which started it. A corrected line may use the same name again.
 From the workstation: scripts/train_queue.sh."""
 import os, re, sys, glob, json, time, shutil, subprocess as sp, threading, shlex
@@ -10,17 +10,18 @@ def say(*a): print(f"[{time.strftime('%H:%M:%S', time.gmtime(time.time() + 8 * 3
 def sh(c): return sp.run(c, shell=True, capture_output=True, text=True, executable="/bin/bash")
 gpu = sh("nvidia-smi --query-gpu=name,memory.total --format=csv,noheader,nounits").stdout.strip().split(", "); vram = int(gpu[1]); MAXP = int(E.get("MAXP", 0)) or (1 if vram < 17000 else 2 if vram < 30000 else 3 if vram < 50000 else 5); say("GPU", gpu, "at most", MAXP, "side by side;", os.cpu_count(), "CPUs")
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); import queue_check
-Q = []; seen = set(); held = set(); dropped = set(); CANCEL = E.get("CANCEL", "/content/cancel.txt"); tars = {}; run = {}; done = []; lock = threading.Lock()
+Q = []; seen = set(); held = set(); dropped = set(); CANCEL = E.get("CANCEL", "/content/cancel.txt"); ending = threading.Event(); tars = {}; run = {}; done = []; lock = threading.Lock()
 def add(text):
     for l in text.strip().splitlines():
         p = [x.strip() for x in l.split("|")]
         if len(p) < 4 or p[0] in seen or l in held or l in dropped: continue
         bad = queue_check.check(l, E["REF"], E.get("BG_FLAGS", ""))[1] if E.get("REF") else []
         if bad: held.add(l); say("HELD", p[0], "not started, correct the line:", "; ".join(bad)); continue
-        seen.add(p[0]); Q.append(dict(line=l, n=p[0], steps=int(p[1]), cap=int(p[2]), tar=p[3], extra=p[4] if len(p) > 4 else "")); tars.setdefault(p[3], None)
+        seen.add(p[0]); Q.append(dict(line=l, n=p[0], steps=int(p[1]), cap=int(p[2]), tar=p[3], tag=next((w[1:] for w in p[4].split() if w[0] == "@"), "") if len(p) > 4 else "", extra=" ".join(w for w in p[4].split() if w[0] not in "@%") if len(p) > 4 else "", ck=next((w[1:] for w in p[4].split() if w[0] == "%"), "") if len(p) > 4 else "")); tars.setdefault(p[3], None)
 def cancel():      # only trainings of this queue, by their names
     if not os.path.exists(CANCEL): return
     names = open(CANCEL).read().split(); os.remove(CANCEL)
+    if "QUEUE_END" in names: names.remove("QUEUE_END"); ending.set(); say("asked to end: no more waiting once the queue is empty")
     for n in names:
         w = next((j for j in Q if j["n"] == n), None); j = run.get(n)
         if w: Q.remove(w); dropped.add(w["line"]); seen.discard(n); say("CANCELLED", n, "(was waiting)")
@@ -32,17 +33,20 @@ def fetcher():
         if t is None: time.sleep(5); continue
         d = f"{W}/data_{t[:-4].replace('.tar+', '_')}"; os.makedirs(d, exist_ok=True)
         if os.path.exists(d + "/.ready"): tars[t] = d; say("data", t, "already here"); continue
-        t0 = time.time(); r = sh(" && ".join(f"bash /content/code/colab/fetch.sh work/{SET}/{q} {W} && tar xf {W}/{q} -C {d} && rm {W}/{q}" for q in t.split("+"))); tars[t] = d if r.returncode == 0 else "failed"; say("data", t, "ready" if r.returncode == 0 else "FAILED " + r.stdout[-200:], f"{(time.time() - t0) / 60:.1f} min,", len(glob.glob(d + "/images/*/*.jpg")), "photos")
+        t0 = time.time(); r = sh(" && ".join(f"bash /content/code/colab/fetch.sh work/{SET}/{q} {W} && tar xf {W}/{q} -C {d} && rm {W}/{q}" for q in t.split("+"))); tars[t] = d if r.returncode == 0 else "failed"; r.returncode == 0 and open(d + "/.ready", "w").close(); say("data", t, "ready" if r.returncode == 0 else "FAILED " + r.stdout[-200:], f"{(time.time() - t0) / 60:.1f} min,", len(glob.glob(d + "/images*/*/*.*")), "photos")
 def sync(): 
     for _ in range(5):
         if sh(f"rsync -a {WS}:{SITE}/{SET}/ {W}/set/").returncode == 0: return
         time.sleep(15)
 def start(j):
     sync(); d = f"{W}/d_{j['n']}"; os.makedirs(d, exist_ok=True); src = tars[j["tar"]]
+    if not os.path.exists(f"{W}/set/transforms_{j['n']}.json"): say("PROBLEM", j["n"], f"not started: no transforms_{j['n']}.json in {SET}"); return
     for x in sorted(y for y in os.listdir(src) if y.startswith(("images", "masks"))): os.path.lexists(f"{d}/{x}") or os.symlink(f"{src}/{x}", f"{d}/{x}")
     own = f"{W}/set/points_{j['n']}.ply"; shutil.copy(own if os.path.exists(own) else f"{W}/set/points.ply", d + "/points.ply"); say(j["n"], "start points from", os.path.basename(own if os.path.exists(own) else "points.ply")); T = json.load(open(f"{W}/set/transforms_{j['n']}.json")); "ply_file_path" in T or say("PROBLEM", j["n"], "transforms has no ply_file_path: added"); T["ply_file_path"] = "points.ply"; json.dump(T, open(d + "/transforms.json", "w")); j["o"] = f"{W}/out_{j['n']}"; os.makedirs(j["o"], exist_ok=True); j["t0"] = time.time()
-    c = [B, "train", "3dgs", "--data", d, "--data-format", "nerfstudio", "--output-dir-prefix", f"{W}/runs", "--output-dir-name", j["n"], "--num-iterations", str(j["steps"]), "--cap-max", str(j["cap"]), "--mask-mode", "segment_and_ignore", "--scene-center", "none", "--steps-per-save", E.get("SAVE_EVERY", "3600"), "--disable-viewer", "1", "--keep-viewer-alive", "0", *shlex.split(E.get("BG_FLAGS", "")), *shlex.split(j["extra"]), "--lang", "en"]
-    j["log"] = f"/content/train_{j['n']}.log"; j["p"] = sp.Popen(c, stdout=open(j["log"], "w"), stderr=sp.STDOUT); run[j["n"]] = j; say("start", j["n"], j["extra"] or "(default)", f"{j['steps']} steps, cap {j['cap']}")
+    c = [f"/content/spfast/{j['tag']}/spirula" if j["tag"] else B, "train", "3dgs", "--data", d, "--data-format", "nerfstudio", "--output-dir-prefix", f"{W}/runs", "--output-dir-name", j["n"], "--num-iterations", str(j["steps"]), "--cap-max", str(j["cap"]), "--mask-mode", "segment_and_ignore", "--scene-center", "none", "--steps-per-save", E.get("SAVE_EVERY", "3600"), "--disable-viewer", "1", "--keep-viewer-alive", "0", *shlex.split(E.get("BG_FLAGS", "")), *shlex.split(j["extra"]), "--lang", "en"]
+    if j.get("ck"):
+        r = f"{W}/runs/{j['n']}"; shutil.rmtree(r, ignore_errors=True); shutil.copytree(j["ck"], r); c[2:3] = ["--resume", r]; say(j["n"], "goes on from", j["ck"], [f for f in os.listdir(r) if f.endswith(".tar")])
+    j["log"] = f"/content/train_{j['n']}.log"; j["p"] = sp.Popen(c, stdout=open(j["log"], "w"), stderr=sp.STDOUT, env=dict(E, LD_LIBRARY_PATH=f"/content/spfast/{j['tag']}:/usr/lib64-nvidia") if j["tag"] else None); run[j["n"]] = j; say("start", j["n"], "build " + (j["tag"] or "vulkan"), j["extra"] or "(default)", f"{j['steps']} steps, cap {j['cap']}")
 def step(j):
     L = glob.glob(f"{W}/d_{j['n']}/logs/train_*.log")
     if not L: return 0
@@ -102,7 +106,7 @@ while True:
     for j in [j for j in Q if tars[j["tar"]] == "failed"]: Q.remove(j); say("PROBLEM no data for", j["n"])
     if not Q and not run and not any(t.is_alive() for t in ths):
         if idle is None: idle = time.time(); say("queue empty: waiting", HOLD // 60, "min for more in /content/queue.txt")
-        if time.time() - idle > HOLD: break
+        if time.time() - idle > HOLD or ending.is_set(): break
     else: idle = None
     time.sleep(10)
 say("all done:", done); print("CHAIN_DONE", flush=True)

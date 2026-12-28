@@ -5,7 +5,7 @@ each bin without a kept frame gets its sharpest frame (relative sharpness >= --m
 D = median kept-frame step of the segment / --densify (scale-free, so it also works on scenes with a rough scale);
 k = D / --deg (one bin per --deg degrees of turning).
 Only between registered frames less than --max_gap s apart (interpolation is unreliable over long gaps).
-Usage: select_dense.py SCENE_JSON FRAMES_JSON OUT_JSON [--densify 2.6] [--deg 8] [--min_rel 0.6]
+Usage: select_dense.py SCENE_JSON FRAMES_JSON OUT_JSON [--densify 2.6] [--deg 8] [--min_rel 0]
 OUT_JSON: {seg: [new frame indices]} (the old ones are not repeated)
 """
 import argparse, json, os
@@ -14,7 +14,7 @@ import numpy as np
 ap = argparse.ArgumentParser()
 ap.add_argument("scene"); ap.add_argument("frames"); ap.add_argument("out")
 ap.add_argument("--densify", type=float, default=2.6); ap.add_argument("--deg", type=float, default=8.0)
-ap.add_argument("--min_rel", type=float, default=0.6); ap.add_argument("--max_gap", type=float, default=2.0)
+ap.add_argument("--min_rel", type=float, default=0.0); ap.add_argument("--max_gap", type=float, default=2.0)
 a = ap.parse_args()
 T = os.environ["T"]
 old = json.load(open(a.frames))

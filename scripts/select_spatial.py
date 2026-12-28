@@ -17,7 +17,7 @@ ap = argparse.ArgumentParser()
 ap.add_argument("scene"); ap.add_argument("frames"); ap.add_argument("out")
 ap.add_argument("--d", type=float, default=0.0); ap.add_argument("--densify", type=float, default=0.0)
 ap.add_argument("--deg", type=float, default=8.0); ap.add_argument("--ref", default="L1C"); ap.add_argument("--segs", default="")
-ap.add_argument("--min_rel", type=float, default=0.6); ap.add_argument("--max_gap", type=float, default=2.0)
+ap.add_argument("--min_rel", type=float, default=0.0); ap.add_argument("--max_gap", type=float, default=2.0)
 a = ap.parse_args(); assert (a.d > 0) != (a.densify > 0), "give --d or --densify"
 old = json.load(open(a.frames)) if os.path.exists(a.frames) else {}
 by = {}

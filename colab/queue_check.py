@@ -11,7 +11,7 @@ def value(old, words):
     if isinstance(old, bool): return words[0].lower() in ("1", "true", "yes", "on")
     v = [json.loads(w) if w.replace(".", "", 1).replace("-", "", 1).replace("e", "", 1).isdigit() else w for w in words]; return v[0] if len(v) == 1 else v
 def predict(line, bg_flags=""):
-    p = [x.strip() for x in line.split("|")]; c = flat(json.load(open(HERE + "/ref_configs/runner_default.json"))); w = ["--num-iterations", p[1], "--cap-max", p[2], *shlex.split(bg_flags), *shlex.split(p[4] if len(p) > 4 else "")]; bad = []; i = 0
+    p = [x.strip() for x in line.split("|")]; c = flat(json.load(open(HERE + "/ref_configs/runner_default.json"))); w = ["--num-iterations", p[1], "--cap-max", p[2], *shlex.split(bg_flags), *(x for x in shlex.split(p[4] if len(p) > 4 else "") if x[0] not in "@%")]; bad = []; i = 0
     while i < len(w):
         k = w[i].lstrip("-").replace("-", "_"); j = i + 1
         while j < len(w) and not w[j].startswith("--"): j += 1
