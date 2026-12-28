@@ -1,0 +1,315 @@
+From d027c5b2b1788021fc866937c386dd45a0061220 Mon Sep 17 00:00:00 2001
+From: kennyfs <kennyfs>
+Date: Sun, 27 Dec 2026 14:51:13 +0800
+Subject: [PATCH 10/25] Appearance chain without tone curve: one matrix an
+ image, its gradient summed per block
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_015ExfGHjGhu7wK416K5kQ1u
+---
+ src/kernels/pixelwise/AppearanceChain.cu | 275 +++++++++++++++++++++++
+ 1 file changed, 275 insertions(+)
+
+diff --git a/src/kernels/pixelwise/AppearanceChain.cu b/src/kernels/pixelwise/AppearanceChain.cu
+index adf726b8..c2832871 100644
+--- a/src/kernels/pixelwise/AppearanceChain.cu
++++ b/src/kernels/pixelwise/AppearanceChain.cu
+@@ -266,6 +266,266 @@ __global__ void appearance_chain_backward_kernel(
+     }
+ }
+ 
++// The layout without tone curve and vignetting is one exposure and one 3x3
++// matrix for the whole image, which the two kernels above build from the eight
++// chromaticity offsets again for every pixel. Here a block builds it once, sums
++// the gradient of the matrix and takes that to the parameters at the end.
++struct AppDual {        // a value and its derivative along one parameter
++    float v, d;
++    __device__ AppDual(float v_ = 0.0f, float d_ = 0.0f) : v(v_), d(d_) {}
++    __device__ AppDual operator+(AppDual o) const { return {v + o.v, d + o.d}; }
++    __device__ AppDual operator-(AppDual o) const { return {v - o.v, d - o.d}; }
++    __device__ AppDual operator*(AppDual o) const { return {v * o.v, v * o.d + d * o.v}; }
++};
++
++// compute_homography of ppisp.slang: params = b, r, g, n offsets, two each.
++__device__ inline void _app_homography(const AppDual q[8], AppDual H[9]) {
++    constexpr float zca[4][3] = {{0.0480542f, -0.0043631f, 0.0481283f},
++                                 {0.0580570f, -0.0179872f, 0.0431061f},
++                                 {0.0433336f, -0.0180537f, 0.0580500f},
++                                 {0.0128369f, -0.0034654f, 0.0128158f}};
++    constexpr float at[4][2] = {{0.0f, 0.0f}, {1.0f, 0.0f}, {0.0f, 1.0f},
++                                {1.0f / 3.0f, 1.0f / 3.0f}};
++    AppDual t[4][2];
++    for (int k = 0; k < 4; ++k) {
++        t[k][0] = AppDual(at[k][0]) + AppDual(zca[k][0]) * q[2 * k] + AppDual(zca[k][1]) * q[2 * k + 1];
++        t[k][1] = AppDual(at[k][1]) + AppDual(zca[k][1]) * q[2 * k] + AppDual(zca[k][2]) * q[2 * k + 1];
++    }
++    // The rows of [gray]_x T, T = the three targets as columns (x, y, 1).
++    const AppDual gx = t[3][0], gy = t[3][1], one(1.0f);
++    AppDual M[3][3];
++    for (int c = 0; c < 3; ++c) {
++        M[0][c] = gy * one - t[c][1];
++        M[1][c] = t[c][0] - gx * one;
++        M[2][c] = gx * t[c][1] - gy * t[c][0];
++    }
++    const auto cross = [&](int a, int b, AppDual l[3]) {
++        l[0] = M[a][1] * M[b][2] - M[a][2] * M[b][1];
++        l[1] = M[a][2] * M[b][0] - M[a][0] * M[b][2];
++        l[2] = M[a][0] * M[b][1] - M[a][1] * M[b][0];
++        return l[0].v * l[0].v + l[1].v * l[1].v + l[2].v * l[2].v;
++    };
++    AppDual l[3];
++    if (cross(0, 1, l) < 1.0e-20f)
++        if (cross(0, 2, l) < 1.0e-20f) cross(1, 2, l);
++    // H = T diag(l) S_inv, S_inv = [[-1,-1,1],[1,0,0],[0,1,0]].
++    for (int r = 0; r < 3; ++r) {
++        const AppDual b = (r < 2 ? t[0][r] : one) * l[0];
++        H[3 * r] = (r < 2 ? t[1][r] : one) * l[1] - b;
++        H[3 * r + 1] = (r < 2 ? t[2][r] : one) * l[2] - b;
++        H[3 * r + 2] = b;
++    }
++    if (fabsf(H[8].v) > 1.0e-20f) {
++        const float inv = 1.0f / H[8].v;
++        const AppDual s(inv, -inv * inv * H[8].d);
++        for (int k = 0; k < 9; ++k) H[k] = H[k] * s;
++    }
++}
++
++struct AppMatrix {
++    float E, H[9];
++    __device__ __forceinline__ float3 apply(float3 c, bool clamp) const {
++        const float3 a = c * E;
++        const float I = a.x + a.y + a.z;
++        const float ox = H[0] * a.x + H[1] * a.y + H[2] * I;
++        const float oy = H[3] * a.x + H[4] * a.y + H[5] * I;
++        const float oz = H[6] * a.x + H[7] * a.y + H[8] * I;
++        const float f = I / fmaxf(oz, 0.0001f * fabsf(I) + 1.0e-8f);
++        float3 r = {ox * f, oy * f, 0.0f};
++        r.z = I - r.x - r.y;
++        if (clamp) r = {fminf(fmaxf(r.x, 0.0f), 1.0f), fminf(fmaxf(r.y, 0.0f), 1.0f),
++                        fminf(fmaxf(r.z, 0.0f), 1.0f)};
++        return r;
++    }
++    // d/dc; adds d/dE's parameter to g[0] and d/dH to g[1..9].
++    __device__ __forceinline__ float3 vjp(float3 c, bool clamp, float3 v, float* g) const {
++        const float3 a = c * E;
++        const float I = a.x + a.y + a.z;
++        const float ox = H[0] * a.x + H[1] * a.y + H[2] * I;
++        const float oy = H[3] * a.x + H[4] * a.y + H[5] * I;
++        const float oz = H[6] * a.x + H[7] * a.y + H[8] * I;
++        const float floor = 0.0001f * fabsf(I) + 1.0e-8f;
++        const float iz = 1.0f / fmaxf(oz, floor), f = I * iz;
++        if (clamp) {
++            const float rx = ox * f, ry = oy * f, rz = I - rx - ry;
++            if (!(rx >= 0.0f && rx <= 1.0f)) v.x = 0.0f;
++            if (!(ry >= 0.0f && ry <= 1.0f)) v.y = 0.0f;
++            if (!(rz >= 0.0f && rz <= 1.0f)) v.z = 0.0f;
++        }
++        const float vr = v.x - v.z, vg = v.y - v.z;
++        const float vox = vr * f, voy = vg * f, vf = vr * ox + vg * oy;
++        const float vz = -vf * f * iz;
++        // Where the two sides of the max() tie, each takes half.
++        const float up = oz > floor ? 1.0f : oz < floor ? 0.0f : 0.5f;
++        const float voz = vz * up;
++        const float vI = v.z + vf * iz +
++            vz * (1.0f - up) * 0.0001f * (float)((I > 0.0f) - (I < 0.0f)) +
++            H[2] * vox + H[5] * voy + H[8] * voz;
++        const float3 va = {H[0] * vox + H[3] * voy + H[6] * voz + vI,
++                           H[1] * vox + H[4] * voy + H[7] * voz + vI, vI};
++        g[0] += va.x * a.x + va.y * a.y + va.z * a.z;
++        g[1] += vox * a.x; g[2] += vox * a.y; g[3] += vox * I;
++        g[4] += voy * a.x; g[5] += voy * a.y; g[6] += voy * I;
++        g[7] += voz * a.x; g[8] += voz * a.y; g[9] += voz * I;
++        return va * E;
++    }
++};
++
++constexpr int kAppMatrixParams = 9;     // exposure, then the offsets
++constexpr unsigned kAppRounds = 8;      // pixels a thread takes
++
++__device__ inline AppMatrix _app_matrix_of(const float* q) {
++    AppDual in[8], H[9];
++    for (int i = 0; i < 8; ++i) in[i] = AppDual(q[1 + i]);
++    _app_homography(in, H);
++    AppMatrix m;
++    m.E = exp2f(q[0]);
++    for (int i = 0; i < 9; ++i) m.H[i] = H[i].v;
++    return m;
++}
++
++__global__ void appearance_matrix_forward_kernel(
++    const AppearanceChainParams p, const unsigned B, const unsigned H, const unsigned W,
++    const PixelPtr in_rgb, const TensorView<float, 4> in_transmittance,
++    const PixelOut out_rgb, const PixelOut raw16
++) {
++    __shared__ AppMatrix shared;
++    const unsigned bid = blockIdx.y;
++    if (threadIdx.x == 0) {
++        const int slot = p.cam_indices ? p.cam_indices[bid] : (int)bid;
++        shared = _app_matrix_of(p.ppisp_params + slot * kAppMatrixParams);
++    }
++    __syncthreads();
++    const AppMatrix m = shared;
++    const bool clamp = p.ppisp_clamp != 0;
++    for (unsigned k = 0; k < kAppRounds; ++k) {
++        const unsigned gid = (blockIdx.x * kAppRounds + k) * blockDim.x + threadIdx.x;
++        if (gid >= H * W) return;
++        const unsigned y = gid / W, x = gid - y * W;
++        const size_t pix = (size_t)bid * H * W + gid;
++        float3 c = make_float3(in_rgb[3 * pix], in_rgb[3 * pix + 1], in_rgb[3 * pix + 2]);
++        if (raw16.p) {
++            c = make_float3(__half2float(__float2half(c.x)), __half2float(__float2half(c.y)),
++                            __half2float(__float2half(c.z)));
++            raw16[3 * pix] = c.x;
++            raw16[3 * pix + 1] = c.y;
++            raw16[3 * pix + 2] = c.z;
++        }
++        if (appearance_has_bg(p)) {
++            bool drawn;
++            const float3 bg = _app_background(p, bid, x, y, W, H, pix, drawn);
++            c = SlangPixelWise::blend_background(c, in_transmittance.load1(bid, y, x), bg);
++        }
++        if (p.ppisp == AppearancePpisp::BeforeEncode) c = m.apply(c, clamp);
++        if (p.cs_enabled)
++            c = SlangPixelWise::working_to_display(c, _app_matrix(p.cs_matrix),
++                                                   p.cs_transfer, p.cs_is_linear != 0);
++        if (p.ppisp == AppearancePpisp::AfterEncode) c = m.apply(c, clamp);
++        out_rgb[3 * pix] = c.x;
++        out_rgb[3 * pix + 1] = c.y;
++        out_rgb[3 * pix + 2] = c.z;
++    }
++}
++
++__global__ void appearance_matrix_backward_kernel(
++    const AppearanceChainParams p, const float overexposure_scale,
++    const unsigned B, const unsigned H, const unsigned W,
++    const PixelPtr in_rgb, const TensorView<float, 4> in_transmittance,
++    TensorView<float, 4> v_rgb, TensorView<float, 4> v_transmittance
++) {
++    __shared__ AppMatrix shared;
++    __shared__ float partial[10][kAppBwdBlock / WARP_SIZE];
++    const unsigned bid = blockIdx.y;
++    const float* q = p.ppisp_params +
++        (p.cam_indices ? p.cam_indices[bid] : (int)bid) * kAppMatrixParams;
++    if (threadIdx.x == 0) shared = _app_matrix_of(q);
++    __syncthreads();
++    const AppMatrix m = shared;
++    const bool clamp = p.ppisp_clamp != 0, has_bg = appearance_has_bg(p);
++    float g[10] = {};
++    for (unsigned k = 0; k < kAppRounds; ++k) {
++        const unsigned gid = (blockIdx.x * kAppRounds + k) * blockDim.x + threadIdx.x;
++        if (gid >= H * W) break;
++        const unsigned y = gid / W, x = gid - y * W;
++        const size_t pix = (size_t)bid * H * W + gid;
++        const float3 raw = make_float3(in_rgb[3 * pix], in_rgb[3 * pix + 1],
++                                       in_rgb[3 * pix + 2]);
++        const float T = has_bg ? in_transmittance.load1(bid, y, x) : 0.0f;
++        bool drawn = false;
++        const float3 bg = has_bg ? _app_background(p, bid, x, y, W, H, pix, drawn)
++                                 : make_float3(0.0f, 0.0f, 0.0f);
++        const float3 c_bg = has_bg ? SlangPixelWise::blend_background(raw, T, bg) : raw;
++        float3 v = v_rgb.load3(bid, y, x);
++        // Every stage is linear in the incoming gradient.
++        if (v.x != 0.0f || v.y != 0.0f || v.z != 0.0f) {
++            const float3 c_pre = p.ppisp == AppearancePpisp::BeforeEncode
++                ? m.apply(c_bg, clamp) : c_bg;
++            float r[10] = {};
++            if (p.ppisp == AppearancePpisp::AfterEncode)
++                v = m.vjp(p.cs_enabled
++                              ? SlangPixelWise::working_to_display(
++                                    c_pre, _app_matrix(p.cs_matrix), p.cs_transfer,
++                                    p.cs_is_linear != 0)
++                              : c_pre, clamp, v, r);
++            if (p.cs_enabled)
++                v = SlangPixelWise::working_to_display_bwd(
++                    c_pre, _app_matrix(p.cs_matrix), p.cs_transfer, p.cs_is_linear != 0, v);
++            if (p.ppisp == AppearancePpisp::BeforeEncode) v = m.vjp(c_bg, clamp, v, r);
++            bool fine = true;
++            #pragma unroll
++            for (int i = 0; i < 10; ++i) fine &= isfinite(r[i]);
++            #pragma unroll
++            for (int i = 0; i < 10; ++i) g[i] += fine ? r[i] : 0.0f;
++        }
++        if (has_bg) {
++            float3 v_raw, v_bg; float v_T;
++            SlangPixelWise::blend_background_bwd(raw, T, bg, v, overexposure_scale,
++                                                 &v_raw, &v_T, &v_bg);
++            v = v_raw;
++            v_transmittance.store1(bid, y, x, v_transmittance.load1(bid, y, x) + v_T);
++        } else if (overexposure_scale != 0.0f) {
++            v = v + SlangPixelWise::overexposure_grad(raw, overexposure_scale);
++        }
++        v_rgb.store3(bid, y, x, v);
++    }
++
++    const unsigned lane = threadIdx.x % WARP_SIZE, wid = threadIdx.x / WARP_SIZE;
++    #pragma unroll
++    for (int i = 0; i < 10; ++i) {
++        #pragma unroll
++        for (int d = 16; d > 0; d >>= 1) g[i] += __shfl_xor_sync(~0u, g[i], d);
++        if (lane == 0) partial[i][wid] = g[i];
++    }
++    __syncthreads();
++    // One lane a parameter: lane 0 the exposure, lane i the i-th offset.
++    if (threadIdx.x >= kAppMatrixParams) return;
++    float sum = 0.0f;
++    const auto total = [&](int i) {
++        float t = 0.0f;
++        for (unsigned w = 0; w < kAppBwdBlock / WARP_SIZE; ++w) t += partial[i][w];
++        return t;
++    };
++    if (threadIdx.x == 0) {
++        sum = total(0) * 0.69314718055994531f;
++    } else {
++        AppDual in[8], D[9];
++        for (int i = 0; i < 8; ++i) in[i] = AppDual(q[1 + i], i + 1 == (int)threadIdx.x ? 1.0f : 0.0f);
++        _app_homography(in, D);
++        for (int i = 0; i < 9; ++i) sum += total(1 + i) * D[i].d;
++    }
++    if (sum != 0.0f && isfinite(sum)) atomicAdd(p.v_ppisp_params + (q - p.ppisp_params) + threadIdx.x, sum);
++}
++
++// SS_APPEARANCE_MATRIX=0 leaves this layout to the generic kernels.
++static bool _app_one_matrix(const AppearanceChainParams& p) {
++    static const bool on = [] {
++        const char* v = spirula::env("APPEARANCE_MATRIX");
++        return !v || v[0] != '0';
++    }();
++    static_assert(kAppParams<(int)PpispParamLayout::NoCRFNoVig> == kAppMatrixParams);
++    return on && p.ppisp != AppearancePpisp::Off && p.ppisp_layout == PpispParamLayout::NoCRFNoVig;
++}
++
+ template<class F>
+ static void _with_app_layout(const AppearanceChainParams& p, F&& f) {
+     if (p.ppisp == AppearancePpisp::Off) { f(std::integral_constant<int, -1>{}); return; }
+@@ -299,6 +559,13 @@ void appearance_chain_forward(
+     const auto& s = std::get<2>(rgb);
+     long b = s[0], h = s[1], w = s[2];
+     if (b * h * w == 0) return;
++    if (_app_one_matrix(p)) {
++        appearance_matrix_forward_kernel<<<_LAUNCH_ARGS_2D(_CEIL_DIV(h*w, (long)kAppRounds), b, 256, 1)>>>(
++            p, (unsigned)b, (unsigned)h, (unsigned)w, _app_in(rgb),
++            _dt3d_to_tv4<float>(transmittance), _app_out(out_rgb), _app_out(raw16));
++        CHECK_DEVICE_ERROR(cudaGetLastError());
++        return;
++    }
+     _with_app_layout(p, [&](auto L) {
+         appearance_chain_forward_kernel<L.value><<<_LAUNCH_ARGS_2D(h*w, b, 256, 1)>>>(
+             p, (unsigned)b, (unsigned)h, (unsigned)w, _app_in(rgb),
+@@ -321,6 +588,14 @@ void appearance_chain_backward(
+     // 2 * weight / N for L = weight * mean(max(-x, x-1, 0)^2) over N = B*H*W*3.
+     const float oe_scale = p.overexposure_weight == 0.0f ? 0.0f
+         : (float)(2.0 * (double)p.overexposure_weight / ((double)b * h * w * 3.0));
++    if (_app_one_matrix(p)) {
++        appearance_matrix_backward_kernel<<<_LAUNCH_ARGS_2D(_CEIL_DIV(h*w, (long)kAppRounds), b, kAppBwdBlock, 1)>>>(
++            p, oe_scale, (unsigned)b, (unsigned)h, (unsigned)w, _app_in(rgb),
++            _dt3d_to_tv4<float>(transmittance), _dt3d_to_tv4<float>(v_rgb),
++            _dt3d_to_tv4<float>(v_transmittance));
++        CHECK_DEVICE_ERROR(cudaGetLastError());
++        return;
++    }
+     _with_app_layout(p, [&](auto L) {
+         appearance_chain_backward_kernel<L.value>
+         <<<_LAUNCH_ARGS_2D(h*w, b, kAppBwdBlock, 1)>>>(
+-- 
+2.56.1
+

@@ -1,0 +1,119 @@
+From 23db6dfb6506ba5e7026f7e2fef1cb51b052a792 Mon Sep 17 00:00:00 2001
+From: kennyfs <kennyfs>
+Date: Sun, 27 Dec 2026 17:58:12 +0800
+Subject: [PATCH 20/25] Blur-tolerant SSIM: the blur strips get their own,
+ shorter segments
+
+They fit 20 blocks on an SM, the gradient strips two: one segment height for
+both left the blur kernels at a quarter of the threads an SM holds. Segment
+heights now follow from the SMs of the device (SS_SSIM_STRIP=N fixes both).
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_015ExfGHjGhu7wK416K5kQ1u
+---
+ src/kernels/loss/FusedSSIM.cu       | 39 ++++++++++++++++++++++++-----
+ src/kernels/loss/FusedSSIMStrip.cuh |  5 +++-
+ 2 files changed, 37 insertions(+), 7 deletions(-)
+
+diff --git a/src/kernels/loss/FusedSSIM.cu b/src/kernels/loss/FusedSSIM.cu
+index 2b87dd04..59736c48 100644
+--- a/src/kernels/loss/FusedSSIM.cu
++++ b/src/kernels/loss/FusedSSIM.cu
+@@ -2244,11 +2244,35 @@ void fused_ssim_backward(
+     }
+ }
+ 
+-// SS_SSIM_STRIP=0: the tile kernels; =ROWS: the strip segments' height.
++// The segment height that ends soonest. A strip kernel's blocks are few and all
++// take as long, so they run in waves of `per_sm` an SM, and a few blocks over a
++// full wave cost a whole one. `lead`: rows a segment reads beyond its own.
++static int _strip_rows(int H, int strips, int lead, int per_sm) {
++    static const int sms = [] {
++        int device = 0, n = 0;
++        cudaGetDevice(&device);
++        return cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, device) == cudaSuccess
++            ? std::max(n, 1) : 1;
++    }();
++    int best = H;
++    int64_t least = INT64_MAX;
++    for (int k = 1; k <= std::max(1, H / 16); ++k) {
++        const int rows = (H + k - 1) / k;
++        const int64_t waves = ((int64_t)strips * k + sms * per_sm - 1) / (sms * per_sm);
++        if (waves * (rows + lead) < least) {
++            least = waves * (rows + lead);
++            best = rows;
++        }
++    }
++    return best;
++}
++
++// SS_SSIM_STRIP=0: the tile kernels; =ROWS: the strip segments' height; 1, the
++// default: by _strip_rows.
+ static int _ssim_strip_rows() {
+     static const int rows = [] {
+         const char* v = spirula::env("SSIM_STRIP");
+-        return v ? std::atoi(v) : 120;
++        return v ? std::atoi(v) : 1;
+     }();
+     return rows;
+ }
+@@ -2301,9 +2325,12 @@ static void _launch_ssim_bt(
+     };
+     const int strip = _ssim_strip_rows();
+     if (strip > 0 && sat <= 0.0f) {
+-        const int seg = strip;
++        const int seg = strip > 1 ? strip
++            : _strip_rows(H, 3 * ((W + SB_T - 1) / SB_T) * B, 4 * HALO, SB_PER_SM);
+         const dim3 gs(3 * ((W + SB_T - 1) / SB_T), (H + seg - 1) / seg, B);
+-        const dim3 gb((W + SBL_S - 1) / SBL_S, (H + seg - 1) / seg, B);
++        const int blur_strips = (W + SBL_S - 1) / SBL_S;
++        const int seg_blur = strip > 1 ? strip : _strip_rows(H, blur_strips * B, 2 * BT_R, SBL_PER_SM);
++        const dim3 gb(blur_strips, (H + seg_blur - 1) / seg_blur, B);
+         auto with_r = [&](auto&& go) {
+             if (t.r <= 3) go(std::integral_constant<int, 3>{});
+             else if (t.r <= 5) go(std::integral_constant<int, 5>{});
+@@ -2312,7 +2339,7 @@ static void _launch_ssim_bt(
+         with_f1([&](auto f1) {
+             with_r([&](auto r) {
+                 _ssim_bt_blur_strip_kernel<false, decltype(r)::value, decltype(f1)::value>
+-                    <<<gb, SBL_S>>>(B, H, W, seg, img1, masks, B_mask, H_mask, W_mask, nullptr,
++                    <<<gb, SBL_S>>>(B, H, W, seg_blur, img1, masks, B_mask, H_mask, W_mask, nullptr,
+                                     t, blurred, norm);
+             });
+         });
+@@ -2326,7 +2353,7 @@ static void _launch_ssim_bt(
+         if (g_blur != nullptr) {
+             with_r([&](auto r) {
+                 _ssim_bt_blur_strip_kernel<true, decltype(r)::value, (int)PixelFormat::F32>
+-                    <<<gb, SBL_S>>>(B, H, W, seg, img1, masks, B_mask, H_mask, W_mask, g_blur,
++                    <<<gb, SBL_S>>>(B, H, W, seg_blur, img1, masks, B_mask, H_mask, W_mask, g_blur,
+                                     t, dL_dimg1, nullptr);
+             });
+             CHECK_DEVICE_ERROR(cudaGetLastError());
+diff --git a/src/kernels/loss/FusedSSIMStrip.cuh b/src/kernels/loss/FusedSSIMStrip.cuh
+index 453328c6..02c0c178 100644
+--- a/src/kernels/loss/FusedSSIMStrip.cuh
++++ b/src/kernels/loss/FusedSSIMStrip.cuh
+@@ -47,8 +47,10 @@ struct BlurTaps {
+ };
+ 
+ // Threads per block = columns with a window; HALO of them each side only feed
+-// their neighbours' gradients.
++// their neighbours' gradients. At 240 registers a thread an SM holds 256 threads;
++// one block of 256 loses more to waiting for each other than it saves in edges.
+ #define SB_S 128
++#define SB_PER_SM 2
+ #define SB_T (SB_S - 2 * HALO)
+ #define SB_L (SB_S + 2 * HALO)
+ 
+@@ -225,6 +227,7 @@ __global__ void __launch_bounds__(SB_S) _ssim_bt_strip_kernel(
+ 
+ // _ssim_bt_blur_kernel the same way: R the taps' radius, every column an output.
+ #define SBL_S 64
++#define SBL_PER_SM 20
+ template<bool adjoint, int R, int kF1>
+ __global__ void __launch_bounds__(SBL_S) _ssim_bt_blur_strip_kernel(
+     int B, int H, int W, int seg, SsimImg img1,
+-- 
+2.56.1
+

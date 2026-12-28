@@ -1,0 +1,63 @@
+From b5b91363a200eec4d17c2b81ef77a7fceb874c63 Mon Sep 17 00:00:00 2001
+From: kennyfs <kennyfs>
+Date: Sun, 27 Dec 2026 17:11:23 +0800
+Subject: [PATCH 19/25] SS_DATA_SEED and SS_STEP_LOG: the same photos in the
+ same order, every step's numbers in full
+
+To compare two builds, or a part switched off, step by step (colab/spfast_steps.py).
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_015ExfGHjGhu7wK416K5kQ1u
+---
+ src/app/TrainerCore.cpp  | 12 ++++++++++++
+ src/data/DataManager.cpp |  4 ++++
+ 2 files changed, 16 insertions(+)
+
+diff --git a/src/app/TrainerCore.cpp b/src/app/TrainerCore.cpp
+index abd088a0..147a1d38 100644
+--- a/src/app/TrainerCore.cpp
++++ b/src/app/TrainerCore.cpp
+@@ -2137,6 +2137,18 @@ std::map<std::string, float> TrainerSession::train_step(int step) {
+         throw std::runtime_error("GPU backend error at step " +
+                                  std::to_string(step) + ": " + err);
+ 
++    // SS_STEP_LOG=1: every step's numbers in full, to compare two builds.
++    static const bool step_log = spirula::env("STEP_LOG") != nullptr;
++    if (step_log) {
++        std::string line = "STEPLOG " + std::to_string(step);
++        for (const auto& [name, value] : losses) {
++            char one[64];
++            std::snprintf(one, sizeof(one), " %.9g", (double)value);
++            line += " " + name + one;
++        }
++        std::fprintf(stderr, "%s\n", line.c_str());
++    }
++
+     // Divergence never recovers, and the run otherwise continues in silence to
+     // a black render and a checkpoint with zero splats. Reported values sit
+     // well under 10, so 1e3 is clear of anything legitimate.
+diff --git a/src/data/DataManager.cpp b/src/data/DataManager.cpp
+index 02b79d1f..fb810efc 100644
+--- a/src/data/DataManager.cpp
++++ b/src/data/DataManager.cpp
+@@ -1308,6 +1308,8 @@ DataManagerImpl::DataManagerImpl(
+ 
+     uint64_t seed = _cfg.seed != 0 ? _cfg.seed
+         : (uint64_t)std::chrono::steady_clock::now().time_since_epoch().count();
++    // SS_DATA_SEED: the same photo order every time, to compare two builds.
++    if (const char* v = spirula::env("DATA_SEED")) seed = std::strtoull(v, nullptr, 10);
+     _rng.seed(seed);
+ 
+     probe_dtypes();
+@@ -2290,6 +2292,8 @@ void DataManagerImpl::start_disk_pipeline() {
+     _q_ready_train = std::make_unique<BoundedQueue<std::shared_ptr<TrainStep>>>((size_t)prefetch);
+ 
+     int n_rgb_workers = std::max(1, _cfg.workers_rgb);
++    // Steps come in the order they are finished: one worker keeps the drawn one.
++    if (spirula::env("DATA_SEED")) n_rgb_workers = 1;
+     for (int t = 0; t < n_rgb_workers; ++t)
+         _workers.emplace_back(&DataManagerImpl::worker_loop_rgb, this);
+ 
+-- 
+2.56.1
+

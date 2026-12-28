@@ -1,0 +1,532 @@
+From 3e82f6f503bdf71c5e92d76a74d13a299e4c539d Mon Sep 17 00:00:00 2001
+From: kennyfs <kennyfs>
+Date: Sun, 27 Dec 2026 13:33:12 +0800
+Subject: [PATCH 04/25] 3DGS colour rasterizer: splat rows in list order, the
+ forward's used splats kept for the backward
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_015ExfGHjGhu7wK416K5kQ1u
+---
+ .../raster/RasterizationEval3DBwd_kernel.cuh  |  12 +-
+ .../raster/RasterizationEval3DFwd_kernel.cuh  |  19 +-
+ .../raster/RasterizationRows_kernel.cuh       | 438 ++++++++++++++++++
+ 3 files changed, 467 insertions(+), 2 deletions(-)
+ create mode 100644 src/kernels/raster/RasterizationRows_kernel.cuh
+
+diff --git a/src/kernels/raster/RasterizationEval3DBwd_kernel.cuh b/src/kernels/raster/RasterizationEval3DBwd_kernel.cuh
+index 00073213..5944c5fb 100644
+--- a/src/kernels/raster/RasterizationEval3DBwd_kernel.cuh
++++ b/src/kernels/raster/RasterizationEval3DBwd_kernel.cuh
+@@ -36,7 +36,7 @@ namespace SlangProjectionUtils {
+ #endif
+ 
+ #if !IS_EVAL3D
+-#include "kernels/raster/RasterizationColor_kernel.cuh"
++#include "kernels/raster/RasterizationRows_kernel.cuh"
+ #endif
+ 
+ 
+@@ -806,6 +806,16 @@ void rasterize_to_pixels_bwd_kernel_wrapper(
+                   accum_mode != DensifyAccumMode::Avg) {
+         if (raster_color_on() && v_render_output_buffer.depths == nullptr) {
+             const dim3 grid = {I, tile_height << macro_log2, tile_width << macro_log2};
++            const auto& kept = raster_rows();
++            if (kept.holds(flatten_ids, n_isects, macro_log2)) {
++                raster_rows_bwd_kernel<SplatPrimitive, accum_mode><<<grid, 32, 0, stream>>>(
++                    I, N, n_isects, gaussian_ids, kept.rows, kept.used, image_width, image_height,
++                    tile_width, tile_height, macro_log2, tile_offsets, flatten_ids,
++                    render_Ts, last_ids, accum_weight_map_buffer,
++                    v_render_output_buffer.rgbs, v_render_Ts, v_splat_sbuffer,
++                    o_accum_weight, o_max_weight, max_weight_scale, kernel_cut);
++                return;
++            }
+             raster_color_bwd_kernel<SplatPrimitive, accum_mode><<<grid, 32, 0, stream>>>(
+                 I, N, n_isects, gaussian_ids, splat_sbuffer, image_width, image_height,
+                 tile_width, tile_height, macro_log2, tile_offsets, flatten_ids,
+diff --git a/src/kernels/raster/RasterizationEval3DFwd_kernel.cuh b/src/kernels/raster/RasterizationEval3DFwd_kernel.cuh
+index b042c652..585a35ca 100644
+--- a/src/kernels/raster/RasterizationEval3DFwd_kernel.cuh
++++ b/src/kernels/raster/RasterizationEval3DFwd_kernel.cuh
+@@ -39,7 +39,7 @@ namespace SlangProjectionUtils {
+ #endif
+ 
+ #if !IS_EVAL3D
+-#include "kernels/raster/RasterizationColor_kernel.cuh"
++#include "kernels/raster/RasterizationRows_kernel.cuh"
+ #endif
+ 
+ // One CUDA block per micro-tile (TILE_SIZE_X x TILE_SIZE_Y pixels, one thread
+@@ -384,9 +384,26 @@ void rasterize_to_pixels_fwd_kernel_wrapper(
+     const float kernel_cut  // Primitive3DGS::kernel_vis; the 2D path only
+ ) {
+ #if !IS_EVAL3D
++    raster_rows().list = nullptr;
+     if constexpr (dist_type == DistortionType::None && !output_median && !output_score) {
+         if (raster_color_on() && render_colors.depths == nullptr) {
+             const dim3 grid = {I, tile_height << macro_log2, tile_width << macro_log2};
++            auto& keep = raster_rows();
++            const size_t tiles = (size_t)I * tile_height * tile_width;
++            if (RasterRows::on() && keep.reserve(n_isects, tiles, macro_log2)) {
++                cudaMemsetAsync(keep.used, 0,
++                                RasterRows::words(n_isects, tiles, macro_log2) * 4, stream);
++                raster_rows_kernel<SplatPrimitive><<<(n_isects + 255) / 256, 256, 0, stream>>>(
++                    n_isects, splat_sbuffer, flatten_ids, keep.rows, kernel_cut);
++                raster_rows_fwd_kernel<><<<grid, 32, 0, stream>>>(
++                    I, n_isects, keep.rows, keep.used, image_width, image_height,
++                    tile_width, tile_height, macro_log2, tile_offsets,
++                    render_colors.rgbs, render_Ts, last_ids, kernel_cut);
++                keep.list = flatten_ids;
++                keep.n = n_isects;
++                keep.macro_log2 = macro_log2;
++                return;
++            }
+             raster_color_fwd_kernel<SplatPrimitive><<<grid, 32, 0, stream>>>(
+                 I, n_isects, splat_sbuffer, image_width, image_height,
+                 tile_width, tile_height, macro_log2, tile_offsets, flatten_ids,
+diff --git a/src/kernels/raster/RasterizationRows_kernel.cuh b/src/kernels/raster/RasterizationRows_kernel.cuh
+new file mode 100644
+index 00000000..9c71feee
+--- /dev/null
++++ b/src/kernels/raster/RasterizationRows_kernel.cuh
+@@ -0,0 +1,438 @@
++#pragma once
++
++// The colour-only case (RasterizationColor_kernel.cuh) with two things kept
++// between its passes, for some video memory:
++//   rows  a splat's screen values once per tile-list entry, in list order, so
++//         that the tiles read runs of memory instead of gathering by splat id;
++//   used  for every micro tile, one bit a list entry: the splats that reached
++//         one of its pixels. The backward visits only those.
++// Sigma is kept in units of ln 2, which makes the kernel a bare 2^-x.
++
++#include "RasterizationColor_kernel.cuh"
++
++struct RasterRows {
++    float4* rows = nullptr;      // [3][n]: x y a b | c reach wx wy | opac r g b
++    uint32_t* used = nullptr;    // [(n / 32 + tiles) * micro tiles a tile]
++    size_t rows_cap = 0, used_cap = 0;
++    // What the last forward left here.
++    const int32_t* list = nullptr;
++    uint32_t n = 0;
++    int macro_log2 = -1;
++
++    static bool on() {           // SS_RASTER_ROWS=0 turns it off
++        static const bool v = [] {
++            const char* e = spirula::env("RASTER_ROWS");
++            return e == nullptr || std::atoi(e) != 0;
++        }();
++        return v;
++    }
++    bool holds(const int32_t* l, uint32_t count, int log2) const {
++        return rows != nullptr && l == list && count == n && log2 == macro_log2;
++    }
++    static size_t words(uint32_t n, size_t tiles, int macro_log2) {
++        return ((size_t)n / 32 + tiles) << (2 * macro_log2);
++    }
++    template<typename T>
++    static bool grow(T*& p, size_t& cap, size_t need) {
++        if (need <= cap) return true;
++        if (p != nullptr) cudaFree(p);
++        p = nullptr;
++        cap = 0;
++        if (cudaMalloc(&p, (need + need / 4) * sizeof(T)) != cudaSuccess) {
++            cudaGetLastError();
++            p = nullptr;
++            return false;
++        }
++        cap = need + need / 4;
++        return true;
++    }
++    bool reserve(uint32_t count, size_t tiles, int log2) {
++        list = nullptr;
++        return count > 0 && grow(rows, rows_cap, (size_t)count * 3) &&
++               grow(used, used_cap, words(count, tiles, log2));
++    }
++};
++inline RasterRows& raster_rows() {
++    static RasterRows r;
++    return r;
++}
++
++constexpr float kLog2E = 1.4426950408889634f;
++
++// 2^-s; rounding can leave a needle's s just under 0.
++__device__ __forceinline__ float exp2_neg(float s) {
++    float r;
++    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(-fmaxf(s, 0.0f)));
++    return r;
++}
++
++template<typename SplatPrimitive>
++__global__ void raster_rows_kernel(
++    const uint32_t n, const typename SplatPrimitive::ScreenBuffer sbuffer,
++    const int32_t* __restrict__ flatten_ids, float4* __restrict__ rows, const float kernel_cut
++) {
++    const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
++    if (i >= n) return;
++    const int64_t sid = flatten_ids[i];
++    const float2 xy = sbuffer.xy(sid);
++    const float3 conic = sbuffer.conic(sid), rgb = sbuffer.rgb(sid);
++    const float opac = sbuffer.opac(sid);
++    const bool ok = opac > ALPHA_THRESHOLD && conic.x > 0.0f && conic.z > 0.0f &&
++                    conic.y * conic.y <= 1.001f * conic.x * conic.z;
++    const float reach = ok ? kernel_reach(opac, kernel_cut) * kLog2E : -1.0f;
++    rows[i] = {xy.x, xy.y, 0.5f * kLog2E * conic.x, kLog2E * conic.y};
++    rows[(size_t)n + i] = {0.5f * kLog2E * conic.z, reach, -conic.y / conic.z, -conic.y / conic.x};
++    rows[2 * (size_t)n + i] = {opac * KernelCut(kernel_cut).inv, rgb.x, rgb.y, rgb.z};
++}
++
++// Does the splat reach the box of pixel centres [x0, x0 + 7] x [y0, y0 + 7],
++// given from its own centre? The nearest point of an edge is where the
++// parabola along it has its vertex, clamped.
++__device__ __forceinline__ bool row_hits(const float4& a, const float4& b, float x0, float y0) {
++    const float x1 = x0 + 7.0f, y1 = y0 + 7.0f;
++    const float u0 = fminf(fmaxf(x0 * b.z, y0), y1), u1 = fminf(fmaxf(x1 * b.z, y0), y1);
++    const float v0 = fminf(fmaxf(y0 * b.w, x0), x1), v1 = fminf(fmaxf(y1 * b.w, x0), x1);
++    const float qx = fminf(x0 * (a.z * x0 + a.w * u0) + b.x * u0 * u0,
++                           x1 * (a.z * x1 + a.w * u1) + b.x * u1 * u1);
++    const float qy = fminf(v0 * (a.z * v0 + a.w * y0) + b.x * y0 * y0,
++                           v1 * (a.z * v1 + a.w * y1) + b.x * y1 * y1);
++    const bool inside = fmaxf(fmaxf(x0, -x1), fmaxf(y0, -y1)) <= 0.0f;
++    return (b.y > 0.0f) & (inside | (fminf(qx, qy) <= b.y));
++}
++
++// Where a micro tile's bits start.
++struct UsedAt {
++    size_t first;
++    int groups;
++    __device__ __forceinline__ UsedAt(int32_t start, int32_t end, size_t tile,
++                                      uint32_t my, uint32_t mx, int macro_log2) {
++        const uint32_t m = (1u << macro_log2) - 1u;
++        groups = (end - start + 31) >> 5;
++        first = ((size_t)(start >> 5) + tile << (2 * macro_log2)) +
++                (size_t)(((my & m) << macro_log2) + (mx & m)) * groups;
++    }
++};
++
++template<int kUnused = 0>
++__global__ void __launch_bounds__(32) raster_rows_fwd_kernel(
++    const uint32_t I, const uint32_t n_isects,
++    const float4* __restrict__ rows, uint32_t* __restrict__ used,
++    const uint32_t image_width, const uint32_t image_height,
++    const uint32_t tile_width, const uint32_t tile_height, const int macro_log2,
++    const int32_t* __restrict__ tile_offsets,
++    float3* __restrict__ render_rgb, float* __restrict__ render_Ts,
++    int32_t* __restrict__ last_ids, const float kernel_cut
++) {
++    constexpr int kB = 8;
++    __shared__ __align__(16) float4 la[32], lb[32];   // x y a b | c opac cut r
++    __shared__ __align__(8) float2 lc[32];            // g b
++    __shared__ int32_t found[64];
++    const uint32_t lane = threadIdx.x;
++    const uint32_t image_id = blockIdx.x, my = blockIdx.y, mx = blockIdx.z;
++    const uint32_t tile_id = (my >> macro_log2) * tile_width + (mx >> macro_log2);
++    const size_t tile = (size_t)image_id * tile_height * tile_width + tile_id;
++    const size_t base = (size_t)image_id * image_height * image_width;
++    const int32_t start = tile_offsets[tile];
++    const int32_t end = image_id == I - 1 && tile_id == tile_width * tile_height - 1
++        ? (int32_t)n_isects : tile_offsets[tile + 1];
++    const UsedAt bits(start, end, tile, my, mx, macro_log2);
++
++    const uint32_t x = mx * 8 + (lane & 7), y = my * 8 + (lane >> 3);
++    const float fx = (float)x + 0.5f, fy = (float)y + 0.5f;
++    const float bx = (float)(mx * 8) + 0.5f, by = (float)(my * 8) + 0.5f;
++    const float ec = kernel_cut > 0.0f ? __expf(-kernel_cut) : 0.0f;
++    float3 C[2] = {{0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}};
++    float T[2] = {1.0f, 1.0f};
++    int32_t last[2] = {0, 0};
++    bool done[2] = {x >= image_width || y >= image_height,
++                    x >= image_width || y + 4 >= image_height};
++    int32_t at = start;
++    int have = 0;
++
++    while (true) {
++        while (have < 32 && at < end) {
++            const int32_t idx = at + (int32_t)lane;
++            bool hit = idx < end;
++            if (hit) {
++                const float4 a = rows[idx], b = rows[(size_t)n_isects + idx];
++                hit = row_hits(a, b, bx - a.x, by - a.y);
++            }
++            const uint32_t hits = __ballot_sync(~0u, hit);
++            if (hit) found[have + __popc(hits & ((1u << lane) - 1u))] = idx;
++            have += __popc(hits);
++            at += 32;
++        }
++        __syncwarp();
++        const int n = min(have, 32);
++        if (n == 0) break;
++        const int32_t mine = (int)lane < n ? found[lane] : -1;
++        have -= n;
++        if (have > 0) {
++            const int32_t rest = found[32 + lane];
++            __syncwarp();
++            found[lane] = rest;
++        }
++        float4 a = {0.0f, 0.0f, 0.0f, 0.0f}, b = a, c = a;
++        if (mine >= 0) {
++            a = rows[mine];
++            b = rows[(size_t)n_isects + mine];
++            c = rows[2 * (size_t)n_isects + mine];
++        }
++        la[lane] = a;
++        lb[lane] = {b.x, c.x, c.x * ec, c.y};
++        lc[lane] = {c.z, c.w};
++        __syncwarp();
++
++        uint32_t took[2] = {0u, 0u};
++        for (int from = 0; from < n; from += kB) {
++            uint32_t bit[2] = {0u, 0u};
++            #pragma unroll
++            for (int i = 0; i < kB; ++i) {
++                const float4 a = la[from + i], b = lb[from + i];
++                const float2 gb = lc[from + i];
++                const float dx = a.x - fx, dy = a.y - fy;
++                const float s0 = dx * a.z * dx, s1 = dx * a.w;
++                #pragma unroll
++                for (int h = 0; h < 2; ++h) {
++                    const float e = dy - 4.0f * h;
++                    const float alpha = fminf(exp2_neg(e * (e * b.x + s1) + s0) * b.y - b.z, 0.999f);
++                    const float w = alpha * T[h], next = T[h] - w;
++                    const bool take = alpha > ALPHA_THRESHOLD;
++                    const bool in = take & (next > 1e-4f) & !done[h];
++                    done[h] = done[h] | (take & !in);
++                    const float wt = in ? w : 0.0f;
++                    C[h].x += b.w * wt;
++                    C[h].y += gb.x * wt;
++                    C[h].z += gb.y * wt;
++                    T[h] = in ? next : T[h];
++                    if (in) bit[h] |= 1u << i;
++                }
++            }
++            took[0] |= bit[0] << from;
++            took[1] |= bit[1] << from;
++        }
++        #pragma unroll
++        for (int h = 0; h < 2; ++h) {
++            const int32_t id = __shfl_sync(~0u, mine, 31 - __clz(took[h] | 1u));
++            if (took[h] != 0u) last[h] = id;
++        }
++        const uint32_t any = __reduce_or_sync(~0u, took[0] | took[1]);
++        if (any >> lane & 1u) {
++            const int32_t k = mine - start;
++            atomicOr(used + bits.first + (k >> 5), 1u << (k & 31));
++        }
++        if (__all_sync(~0u, done[0] && done[1])) break;
++    }
++
++    #pragma unroll
++    for (int h = 0; h < 2; ++h) {
++        if (x >= image_width || y + 4 * h >= image_height) continue;
++        const size_t p = base + (size_t)(y + 4 * h) * image_width + x;
++        render_rgb[p] = C[h];
++        render_Ts[p] = T[h];
++        last_ids[p] = last[h];
++    }
++}
++
++// Backward, back to front in batches of 8 splats. Pixels first: every lane
++// undoes its two pixels splat by splat and leaves three numbers per (splat,
++// pixel) in shared memory. Then splats: 4 lanes a splat, each a row of 8
++// pixels in both halves, sum them up; along a row only 1, i and i^2 weigh the
++// gradient, and the splat's own centre comes in afterwards. Splat i's numbers
++// lie at column lane ^ i, so that neither pass has two lanes on one bank.
++template<typename SplatPrimitive, DensifyAccumMode accum_mode>
++__global__ void __launch_bounds__(32) raster_rows_bwd_kernel(
++    const uint32_t I, const uint32_t N, const uint32_t n_isects,
++    const uint32_t* __restrict__ gaussian_ids,
++    const float4* __restrict__ rows, const uint32_t* __restrict__ used,
++    const uint32_t image_width, const uint32_t image_height,
++    const uint32_t tile_width, const uint32_t tile_height, const int macro_log2,
++    const int32_t* __restrict__ tile_offsets, const int32_t* __restrict__ flatten_ids,
++    const float* __restrict__ render_Ts, const int32_t* __restrict__ last_ids,
++    const float* __restrict__ accum_weight_map,
++    const float3* __restrict__ v_render_rgb, const float* __restrict__ v_render_Ts,
++    typename SplatPrimitive::ScreenBuffer v_sbuffer,
++    float* __restrict__ o_accum_weight,
++    float* __restrict__ o_max_weight, const float max_weight_scale, const float kernel_cut
++) {
++    constexpr int kB = 8;
++    constexpr bool kAccum = accum_any(accum_mode);
++    __shared__ __align__(16) float4 la[32], lb[32], lc[32];   // x y a b | c opac cut r | g b index
++    __shared__ __align__(16) float4 pix[64];     // the colour gradient, the densify weight
++    __shared__ float mat[3][2 * kB * 32];
++    __shared__ int32_t found[64];
++    const uint32_t lane = threadIdx.x;
++    const uint32_t image_id = blockIdx.x, my = blockIdx.y, mx = blockIdx.z;
++    const uint32_t tile_id = (my >> macro_log2) * tile_width + (mx >> macro_log2);
++    const size_t tile = (size_t)image_id * tile_height * tile_width + tile_id;
++    const size_t base = (size_t)image_id * image_height * image_width;
++
++    const uint32_t x = mx * 8 + (lane & 7), y = my * 8 + (lane >> 3);
++    const float fx = (float)x + 0.5f, fy = (float)y + 0.5f;
++    float T[2], vT[2];
++    float3 vc[2];
++    int32_t last[2];
++    #pragma unroll
++    for (int h = 0; h < 2; ++h) {
++        const bool in = x < image_width && y + 4 * h < image_height;
++        const size_t p = base + (size_t)(y + 4 * h) * image_width + x;
++        T[h] = 1.0f;
++        vT[h] = 0.0f;
++        vc[h] = {0.0f, 0.0f, 0.0f};
++        last[h] = in ? last_ids[p] : -1;
++        float a = 0.0f;
++        if (in) {
++            T[h] = render_Ts[p];
++            vT[h] = v_render_Ts[p];
++            vc[h] = v_render_rgb[p];
++            if (kAccum) a = accum_weight_map[p];
++        }
++        pix[h * 32 + lane] = {vc[h].x, vc[h].y, vc[h].z, a};
++    }
++
++    const int32_t start = tile_offsets[tile];
++    const int32_t end = image_id == I - 1 && tile_id == tile_width * tile_height - 1
++        ? (int32_t)n_isects : tile_offsets[tile + 1];
++    const UsedAt bits(start, end, tile, my, mx, macro_log2);
++    const float ec = kernel_cut > 0.0f ? __expf(-kernel_cut) : 0.0f;
++    const int s = lane & 7, q = lane >> 3;
++    const float cx0 = (float)(mx * 8) + 0.5f, cy0 = (float)(my * 8 + q) + 0.5f;
++    int g = bits.groups - 1, have = 0;
++    uint32_t words = 0u;          // this lane's of the next 32, from the back
++    int k = 0;
++
++    while (true) {
++        while (have < 32 && g >= 0) {
++            if ((k & 31) == 0) words = g >= (int)lane ? used[bits.first + g - lane] : 0u;
++            const uint32_t w = __shfl_sync(~0u, words, k & 31);
++            if (w >> lane & 1u) found[have + __popc(w >> lane >> 1)] = start + g * 32 + (int)lane;
++            have += __popc(w);
++            ++k;
++            --g;
++        }
++        __syncwarp();
++        const int n = min(have, 32);
++        if (n == 0) break;
++        const int32_t mine = (int)lane < n ? found[lane] : -1;
++        have -= n;
++        if (have > 0) {
++            const int32_t rest = found[32 + lane];
++            __syncwarp();
++            found[lane] = rest;
++        }
++        float4 a = {0.0f, 0.0f, 0.0f, 0.0f}, b = a, c = a;
++        if (mine >= 0) {
++            a = rows[mine];
++            b = rows[(size_t)n_isects + mine];
++            c = rows[2 * (size_t)n_isects + mine];
++        }
++        la[lane] = a;
++        lb[lane] = {b.x, c.x, c.x * ec, c.y};
++        lc[lane] = {c.z, c.w, __int_as_float(mine), 0.0f};
++        __syncwarp();
++        float sx = 0.0f, sy = 0.0f, sxx = 0.0f, sxy = 0.0f, syy = 0.0f;
++        float so = 0.0f, sw = 0.0f, top = 0.0f;
++        float3 sc = {0.0f, 0.0f, 0.0f};
++        for (int sub = 0; sub * kB < n; ++sub) {
++            #pragma unroll
++            for (int i = 0; i < kB; ++i) {
++                const float4 a = la[sub * kB + i], b = lb[sub * kB + i], c = lc[sub * kB + i];
++                const float dx = a.x - fx, dy = a.y - fy;
++                const float k0 = dx * a.z * dx, k1 = dx * a.w;
++                #pragma unroll
++                for (int h = 0; h < 2; ++h) {
++                    const float e = dy - 4.0f * h;
++                    const float full = exp2_neg(e * (e * b.x + k1) + k0) * b.y - b.z;
++                    const float clipped = fminf(full, 0.999f);
++                    // Not taken is alpha 0, which leaves the pixel as it is.
++                    const bool take = (clipped > ALPHA_THRESHOLD) & (__float_as_int(c.z) <= last[h]);
++                    const float alpha = take ? clipped : 0.0f;
++                    const float d = b.w * vc[h].x + c.x * vc[h].y + c.y * vc[h].z - vT[h];
++                    T[h] *= __fdividef(1.0f, 1.0f - alpha);
++                    vT[h] += alpha * d;
++                    const float w = alpha * T[h], o = w * d;
++                    const bool open = take & (full <= 0.999f);
++                    const int m = h * kB * 32 + i * 32 + (lane ^ i);
++                    mat[0][m] = w;
++                    mat[1][m] = open ? T[h] * d * b.z + o : 0.0f;
++                    mat[2][m] = open ? o : 0.0f;
++                }
++            }
++            __syncwarp();
++            float m0[2] = {0.0f, 0.0f}, m1[2] = {0.0f, 0.0f}, m2[2] = {0.0f, 0.0f};
++            float ro = 0.0f, rw = 0.0f, rt = 0.0f;
++            float3 rc = {0.0f, 0.0f, 0.0f};
++            #pragma unroll
++            for (int i = 0; i < 8; ++i) {
++                const int row = s * 32 + q * 8 + (i ^ s);
++                #pragma unroll
++                for (int h = 0; h < 2; ++h) {
++                    const int m = h * kB * 32 + row;
++                    const float w = mat[0][m], g = mat[1][m], o = mat[2][m];
++                    const float4 v = pix[h * 32 + q * 8 + i];
++                    m0[h] += g;
++                    m1[h] += (float)i * g;
++                    m2[h] += (float)(i * i) * g;
++                    ro += o;
++                    rc.x += w * v.x;
++                    rc.y += w * v.y;
++                    rc.z += w * v.z;
++                    rt = fmaxf(rt, w);
++                    if constexpr (accum_mode == DensifyAccumMode::Max) rw = fmaxf(rw, w * v.w);
++                    else if constexpr (kAccum) rw += w * v.w;
++                }
++            }
++            // From the tile's grid to the splat's centre.
++            const float2 at = *(const float2*)&la[sub * kB + s];
++            const float X = at.x - cx0;
++            float rx = 0.0f, ry = 0.0f, rxx = 0.0f, rxy = 0.0f, ryy = 0.0f;
++            #pragma unroll
++            for (int h = 0; h < 2; ++h) {
++                const float Y = at.y - cy0 - 4.0f * h;
++                const float gx = X * m0[h] - m1[h], gy = Y * m0[h];
++                rx += gx;
++                ry += gy;
++                rxx += X * (gx - m1[h]) + m2[h];
++                rxy += Y * gx;
++                ryy += Y * gy;
++            }
++            __syncwarp();
++            #pragma unroll
++            for (int d = 8; d < 32; d <<= 1) {
++                rx += __shfl_xor_sync(~0u, rx, d);
++                ry += __shfl_xor_sync(~0u, ry, d);
++                rxx += __shfl_xor_sync(~0u, rxx, d);
++                rxy += __shfl_xor_sync(~0u, rxy, d);
++                ryy += __shfl_xor_sync(~0u, ryy, d);
++                ro += __shfl_xor_sync(~0u, ro, d);
++                rc.x += __shfl_xor_sync(~0u, rc.x, d);
++                rc.y += __shfl_xor_sync(~0u, rc.y, d);
++                rc.z += __shfl_xor_sync(~0u, rc.z, d);
++                rt = fmaxf(rt, __shfl_xor_sync(~0u, rt, d));
++                if constexpr (accum_mode == DensifyAccumMode::Max)
++                    rw = fmaxf(rw, __shfl_xor_sync(~0u, rw, d));
++                else if constexpr (kAccum)
++                    rw += __shfl_xor_sync(~0u, rw, d);
++            }
++            if (q == sub) {
++                sx = rx; sy = ry; sxx = rxx; sxy = rxy; syy = ryy;
++                so = ro; sw = rw; top = rt; sc = rc;
++            }
++        }
++        if (mine >= 0) {
++            const int64_t sid = flatten_ids[mine];
++            const float cx = a.z * (2.0f / kLog2E), cy = a.w * (1.0f / kLog2E), cz = b.x * (2.0f / kLog2E);
++            atomicAddFVec(&v_sbuffer.xy(sid), float2{-(cx * sx + cy * sy), -(cy * sx + cz * sy)});
++            atomicAddFVec(&v_sbuffer.conic(sid), float3{-0.5f * sxx, -sxy, -0.5f * syy});
++            atomicAddFVec(&v_sbuffer.opac(sid), so * KernelCut(kernel_cut).inv / c.x);
++            atomicAddFVec(&v_sbuffer.rgb(sid), sc);
++            const uint32_t wid = gaussian_ids ? gaussian_ids[sid] : (uint32_t)sid % N;
++            if constexpr (accum_mode == DensifyAccumMode::Max)
++                atomicMax(o_accum_weight + wid, sw);
++            else if constexpr (kAccum)
++                atomicAdd(o_accum_weight + wid, sw);
++            if (o_max_weight != nullptr) atomicMax(o_max_weight + wid, top * max_weight_scale);
++        }
++        __syncwarp();
++    }
++}
+-- 
+2.56.1
+

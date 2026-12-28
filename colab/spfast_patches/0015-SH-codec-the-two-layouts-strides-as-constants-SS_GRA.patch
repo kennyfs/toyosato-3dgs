@@ -1,0 +1,182 @@
+From 2d605432cdf922c090ff04f03e3bd6cef1654318 Mon Sep 17 00:00:00 2001
+From: kennyfs <kennyfs>
+Date: Sun, 27 Dec 2026 16:07:06 +0800
+Subject: [PATCH 15/25] SH codec: the two layouts' strides as constants;
+ SS_GRAD_FP32 for the split path
+
+The generated harmonics divide by bounds_stride for every coefficient, 64-bit
+and with a run-time divisor: 45 divisions a splat in each projection kernel.
+ShSplatCells gives them constants, so they are shifts. L4, 1.2M splats, ms a
+picture: fused projection backward 1.55 -> 1.42, packed forward .30 -> .28.
+
+SS_GRAD_FP32=1: with split_batch the gradients of every camera were decoded,
+added and encoded again (projection_bwd_quantgrad 3.38 ms). In fp32 the plain
+projection backward adds them: 18.9 -> 16.6 ms a picture, 236 bytes a splat.
+Plain adds instead of atomics there were slower (.84 -> 1.12): twice the traffic.
+---
+ src/core/ShSplatCells.cuh                     | 27 +++++++++++++++++++
+ src/engine/EngineTrainStep.cpp                |  8 +++++-
+ .../optim/FusedProjectionBwdOptim_kernel.cuh  |  7 ++---
+ .../projection/ProjectionBwd_kernel.cuh       | 15 +++++++----
+ .../projection/ProjectionPackedFwd_kernel.cuh | 21 ++++++++++-----
+ 5 files changed, 62 insertions(+), 16 deletions(-)
+ create mode 100644 src/core/ShSplatCells.cuh
+
+diff --git a/src/core/ShSplatCells.cuh b/src/core/ShSplatCells.cuh
+new file mode 100644
+index 00000000..3810df48
+--- /dev/null
++++ b/src/core/ShSplatCells.cuh
+@@ -0,0 +1,27 @@
++#pragma once
++
++#include "core/Tensor.h"
++
++// One splat's SH values, for the generated harmonics (sh{N}_to_color_q*). They
++// find a cell's bound with `cell / bounds_stride`, a 64-bit division for every
++// coefficient; with kStride and kPitch, constants of the layout, it is a shift.
++// kStride of the FPBO layout only has to exceed every cell index: `bounds`
++// already points at the splat's one bound.
++template<int BITS, bool FPBO>
++struct ShSplatCells {
++    static constexpr int64_t kStride = FPBO ? (int64_t(1) << 32) : 256;
++    static constexpr int64_t kPitch  = FPBO ? 512 : 0;
++    uint8_t* packed;
++    float2* bounds;
++    int64_t base;
++
++    __device__ ShSplatCells(const uint8_t* packed_, const float2* bounds_,
++                            uint32_t num_sh_buffer, int64_t gid) {
++        const int64_t first = sh_quant_addr(num_sh_buffer, FPBO ? 0 : 256).base(gid);
++        const int64_t block = FPBO ? gid >> 8 : first >> 8;
++        const int64_t skip = FPBO ? first : block * 256;
++        packed = const_cast<uint8_t*>(packed_) + skip * (BITS / 8);
++        bounds = const_cast<float2*>(bounds_) + block;
++        base = first - skip;
++    }
++};
+diff --git a/src/engine/EngineTrainStep.cpp b/src/engine/EngineTrainStep.cpp
+index 61244e8d..e67e582e 100644
+--- a/src/engine/EngineTrainStep.cpp
++++ b/src/engine/EngineTrainStep.cpp
+@@ -174,8 +174,14 @@ static std::map<std::string, float> _engine_step_fwd_bwd_only(
+     // Block-wise quantized gradient accumulation: only on the non-FPBO path
+     // (FPBO already avoids fp32 grad buffers) and only when quantization is on.
+     // Preserves split_batch via the projection-bwd kernel's requantize-accumulate.
++    // SS_GRAD_FP32=1 keeps the split path's gradients in fp32: 236 bytes a splat
++    // at SH degree 3, and no decode / re-encode for every camera.
++    static const bool grad_fp32 = [] {
++        const char* v = spirula::env("GRAD_FP32");
++        return v && *v && v[0] != '0';
++    }();
+     engine().grad.quantize_grad = !cfg.optim.use_fused_proj_bwd_optim &&
+-                                  (cfg.optim.quantization_level != 0);
++                                  (cfg.optim.quantization_level != 0) && !grad_fp32;
+     engine().grad.fp32_geometry = cfg.optim.keep_fp32_geometry_grad;
+ 
+     _set_cur_cam_indices(bilagrid_cam_indices);
+diff --git a/src/kernels/optim/FusedProjectionBwdOptim_kernel.cuh b/src/kernels/optim/FusedProjectionBwdOptim_kernel.cuh
+index 8f2c10c5..1397d0f9 100644
+--- a/src/kernels/optim/FusedProjectionBwdOptim_kernel.cuh
++++ b/src/kernels/optim/FusedProjectionBwdOptim_kernel.cuh
+@@ -26,6 +26,7 @@ namespace SlangPixelWise {
+ 
+ #include <cooperative_groups.h>
+ #include "core/AabbQuant.cuh"
++#include "core/ShSplatCells.cuh"
+ namespace cg = cooperative_groups;
+ 
+ 
+@@ -306,11 +307,11 @@ __global__ void fused_projection_bwd_optimizer_3dgs_kernel
+         if constexpr (VALUE_BITS == 32) {
+             splat_world.template project_vjp<camera_model, distortion, false, 32>(cam, v_splat_screen, v_splat_world, v_R, v_t);
+         } else {
+-            const ShQuantAddr sha_vjp = sh_quant_addr(num_sh_buffer, 0);
++            using Cells = ShSplatCells<VALUE_BITS, true>;
++            const Cells sh(sh_value_packed, sh_value_bounds, num_sh_buffer, gid);
+             splat_world.template project_vjp<camera_model, distortion, false, VALUE_BITS>(
+                 cam, v_splat_screen, v_splat_world, v_R, v_t,
+-                const_cast<uint8_t*>(sh_value_packed), sh_value_bounds,
+-                sha_vjp.base(gid), sha_vjp.bounds_stride, sha_vjp.pair_pitch);
++                sh.packed, sh.bounds, sh.base, Cells::kStride, Cells::kPitch);
+         }
+ 
+         // TODO: affects performance, refactor this as a template argument?
+diff --git a/src/kernels/projection/ProjectionBwd_kernel.cuh b/src/kernels/projection/ProjectionBwd_kernel.cuh
+index 140ddbfd..50a28fe3 100644
+--- a/src/kernels/projection/ProjectionBwd_kernel.cuh
++++ b/src/kernels/projection/ProjectionBwd_kernel.cuh
+@@ -11,6 +11,7 @@
+ 
+ #include <cooperative_groups.h>
+ #include "core/AabbQuant.cuh"
++#include "core/ShSplatCells.cuh"
+ namespace cg = cooperative_groups;
+ 
+ 
+@@ -92,14 +93,18 @@ __global__ void projection_fused_bwd_kernel(
+     if constexpr (VALUE_BITS == 32) {
+         splat_world.template project_vjp<camera_model, distortion, true, 32>(
+             cam, v_splat_screen, v_splat_world, v_R, v_t);
++    } else if (sh_bounds_stride > 0) {
++        using Cells = ShSplatCells<VALUE_BITS, false>;
++        const Cells sh(sh_value_packed, sh_value_bounds, num_sh_buffer, gid);
++        splat_world.template project_vjp<camera_model, distortion, true, VALUE_BITS>(
++            cam, v_splat_screen, v_splat_world, v_R, v_t,
++            sh.packed, sh.bounds, sh.base, Cells::kStride, Cells::kPitch);
+     } else {
+-        const ShQuantAddr sha = sh_quant_addr(num_sh_buffer, sh_bounds_stride);
+-        const int64_t sh_base = sha.base(gid);
++        using Cells = ShSplatCells<VALUE_BITS, true>;
++        const Cells sh(sh_value_packed, sh_value_bounds, num_sh_buffer, gid);
+         splat_world.template project_vjp<camera_model, distortion, true, VALUE_BITS>(
+             cam, v_splat_screen, v_splat_world, v_R, v_t,
+-            const_cast<uint8_t*>(sh_value_packed),
+-            const_cast<float2*>(sh_value_bounds),
+-            sh_base, sha.bounds_stride, sha.pair_pitch);
++            sh.packed, sh.bounds, sh.base, Cells::kStride, Cells::kPitch);
+     }
+ 
+     // Save results
+diff --git a/src/kernels/projection/ProjectionPackedFwd_kernel.cuh b/src/kernels/projection/ProjectionPackedFwd_kernel.cuh
+index 4045e951..e90d2b06 100644
+--- a/src/kernels/projection/ProjectionPackedFwd_kernel.cuh
++++ b/src/kernels/projection/ProjectionPackedFwd_kernel.cuh
+@@ -4,6 +4,7 @@
+ #include <core/Common.cuh>
+ 
+ #include "core/AabbQuant.cuh"
++#include "core/ShSplatCells.cuh"
+ #include "shaders/packed_mask.h"
+ 
+ #ifndef NO_TORCH
+@@ -186,13 +187,19 @@ __global__ void projection_packed_fwd_kernel(
+         splat_world.template project<camera_model, distortion, 32>(
+             cam, splat_screen, aabb, sorting_depth, radius);
+     } else {
+-        const ShQuantAddr sha = sh_quant_addr(num_sh_buffer, sh_bounds_stride);
+-        const int64_t sh_base = sha.base(gid);
+-        splat_world.template project<camera_model, distortion, VALUE_BITS>(
+-            cam, splat_screen, aabb, sorting_depth, radius,
+-            const_cast<uint8_t*>(sh_value_packed),
+-            const_cast<float2*>(sh_value_bounds),
+-            sh_base, sha.bounds_stride, sha.pair_pitch);
++        if (sh_bounds_stride > 0) {
++            using Cells = ShSplatCells<VALUE_BITS, false>;
++            const Cells sh(sh_value_packed, sh_value_bounds, num_sh_buffer, gid);
++            splat_world.template project<camera_model, distortion, VALUE_BITS>(
++                cam, splat_screen, aabb, sorting_depth, radius,
++                sh.packed, sh.bounds, sh.base, Cells::kStride, Cells::kPitch);
++        } else {
++            using Cells = ShSplatCells<VALUE_BITS, true>;
++            const Cells sh(sh_value_packed, sh_value_bounds, num_sh_buffer, gid);
++            splat_world.template project<camera_model, distortion, VALUE_BITS>(
++                cam, splat_screen, aabb, sorting_depth, radius,
++                sh.packed, sh.bounds, sh.base, Cells::kStride, Cells::kPitch);
++        }
+     }
+ 
+     // Save results
+-- 
+2.56.1
+

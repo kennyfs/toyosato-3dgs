@@ -1,0 +1,50 @@
+From 58092db1a3eb8d08cd80febc21eb19ab90a1b994 Mon Sep 17 00:00:00 2001
+From: kennyfs <kennyfs>
+Date: Sun, 27 Dec 2026 14:54:44 +0800
+Subject: [PATCH 11/25] Raster stops at 0.2 % transmittance; the random
+ background skips decoding what it codes again
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_015ExfGHjGhu7wK416K5kQ1u
+---
+ src/kernels/pixelwise/BackgroundNoise.cuh       | 4 +++-
+ src/kernels/raster/RasterizationRows_kernel.cuh | 5 +++--
+ 2 files changed, 6 insertions(+), 3 deletions(-)
+
+diff --git a/src/kernels/pixelwise/BackgroundNoise.cuh b/src/kernels/pixelwise/BackgroundNoise.cuh
+index ee59fe78..1ae5f48d 100644
+--- a/src/kernels/pixelwise/BackgroundNoise.cuh
++++ b/src/kernels/pixelwise/BackgroundNoise.cuh
+@@ -60,7 +60,9 @@ __device__ __forceinline__ float3 _bg_color(int transfer, bool is_linear,
+                                             unsigned x, unsigned y, unsigned W,
+                                             float randomize_weight, float p) {
+     float3 background = _bg_sample(blocky, block_px, seed, bid, x, y, W);
+-    background = 0.5 + 0.5*randomize_weight * background;
++    background = 0.5f + (0.5f * randomize_weight) * background;
+     background = SlangPixelWise::background_apply_exponent(background, p);
++    // Decoded and coded again with the same curve: the draw itself.
++    if (!is_linear && transfer == 0) return background;
+     return SlangPixelWise::display_to_working3(background, transfer, is_linear);
+ }
+diff --git a/src/kernels/raster/RasterizationRows_kernel.cuh b/src/kernels/raster/RasterizationRows_kernel.cuh
+index 6e90ddca..be74e962 100644
+--- a/src/kernels/raster/RasterizationRows_kernel.cuh
++++ b/src/kernels/raster/RasterizationRows_kernel.cuh
+@@ -32,11 +32,12 @@ struct RasterRows {
+     static size_t words(uint32_t n, size_t tiles, int macro_log2) {
+         return ((size_t)n / 32 + tiles) << (2 * macro_log2);
+     }
+-    // SS_RASTER_STOP: a pixel is finished when no more than this gets through.
++    // A pixel is finished when no more than this gets through: half a step of an
++    // 8-bit photo. SS_RASTER_STOP=1e-4 is what the general kernels do.
+     static float stop() {
+         static const float v = [] {
+             const char* e = spirula::env("RASTER_STOP");
+-            return e == nullptr ? 1e-4f : (float)std::atof(e);
++            return e == nullptr ? 2e-3f : (float)std::atof(e);
+         }();
+         return v;
+     }
+-- 
+2.56.1
+

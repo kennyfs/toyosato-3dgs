@@ -1,0 +1,359 @@
+From d36b4bf65770679f6979984778a4be3f8b487517 Mon Sep 17 00:00:00 2001
+From: kennyfs <kennyfs>
+Date: Sun, 27 Dec 2026 16:27:09 +0800
+Subject: [PATCH 16/25] Training pictures go to the device before their step
+ starts
+
+The step copied every picture and its mask from pageable memory when it came
+to it: 1.5 ms of transfer and .47 ms of waiting around it a picture, with the
+GPU idle. The decode worker that finishes a step now copies them through pinned
+memory on a stream of its own (GtPrefetch.cpp, SS_GT_PREFETCH=0 turns it off).
+L4, 1.2M splats, 3 pictures a step, ms a picture: split_batch with SS_GRAD_FP32
+17.0 -> 15.5, unsplit 14.9 -> 14.2. Idle time 2.4 -> .9 ms a step.
+
+The split path's optimizer no longer clears the gradients: the next step's
+first camera clears them anyway.
+---
+ src/data/DataManager.cpp         |   7 +-
+ src/data/DataManager.h           |  13 +++
+ src/engine/EngineDataManager.cpp |   9 +-
+ src/engine/EngineInternal.h      |   6 ++
+ src/engine/EngineOptim.cpp       |   4 +-
+ src/engine/EngineSetup.cpp       |   2 +
+ src/engine/GtPrefetch.cpp        | 173 +++++++++++++++++++++++++++++++
+ 7 files changed, 209 insertions(+), 5 deletions(-)
+ create mode 100644 src/engine/GtPrefetch.cpp
+
+diff --git a/src/data/DataManager.cpp b/src/data/DataManager.cpp
+index c3ea9872..02b79d1f 100644
+--- a/src/data/DataManager.cpp
++++ b/src/data/DataManager.cpp
+@@ -816,6 +816,8 @@ void DecodedBatch::build_views() {
+     input_source_models_view = input_source_params_view = none;
+     viewmats_view = intrins_view = dist_coeffs_view = none;
+     rgb_view = mask_view = depth_view = normal_view = none;
++    rgb_device = mask_device = none;
++    device_hold.reset();
+     // Camera-param views use the POST-split count.
+     int64_t B_post = num;
+     viewmats_view    = mk(viewmats.data(),    4, {B_post, 4LL, 4LL});
+@@ -2459,7 +2461,10 @@ void DataManagerImpl::publish_if_done(DecodeJob& job) {
+     // fetch_sub returns the value BEFORE the subtract, so == 1 means this call
+     // took the counter to zero: we own publishing.
+     if (job.remaining->fetch_sub(1) != 1) return;
+-    for (auto& sub : job.step->subs) sub->build_views();
++    for (auto& sub : job.step->subs) {
++        sub->build_views();
++        if (_cfg.on_ready) _cfg.on_ready(*sub);
++    }
+     _q_ready_train->push(std::move(job.step));
+ }
+ 
+diff --git a/src/data/DataManager.h b/src/data/DataManager.h
+index df3f7595..337d794f 100644
+--- a/src/data/DataManager.h
++++ b/src/data/DataManager.h
+@@ -18,6 +18,7 @@
+ #include <condition_variable>
+ #include <cstdint>
+ #include <deque>
++#include <functional>
+ #include <memory>
+ #include <mutex>
+ #include <stdexcept>
+@@ -45,6 +46,8 @@ enum class CacheMode {
+     DISK    // async per-modality prefetch pool, nothing pre-decoded
+ };
+ 
++struct DecodedBatch;
++
+ struct DataManagerConfig {
+     CacheMode cache_mode = CacheMode::CPU;
+     // fetch_one only: nothing preloaded or prefetched, each image decoded when
+@@ -81,6 +84,10 @@ struct DataManagerConfig {
+     // Hard upper bound on RAM consumed by ready / partially-ready batches.
+     int prefetch_batches = 4;
+ 
++    // Called for every batch of a training step by the decode worker that
++    // finishes the step, before the step can be taken (DISK only).
++    std::function<void(DecodedBatch&)> on_ready;
++
+     // Swap keep and ignore in every mask file, before mask_boundary_offset.
+     // For masks that mark what to EXCLUDE, the other convention in the wild.
+     bool flip_mask = false;
+@@ -264,6 +271,12 @@ struct DecodedBatch {
+     TorchTensorView        depth_view{0, 0, {}};
+     TorchTensorView        normal_view{0, 0, {}};
+ 
++    // The RGB and mask buffers on the device, if DataManagerConfig::on_ready
++    // copied them there; null otherwise. device_hold owns the memory.
++    TorchTensorView        rgb_device{0, 0, {}};
++    TorchTensorView        mask_device{0, 0, {}};
++    std::shared_ptr<void>  device_hold;
++
+     // Populate the *_view fields from the *_buffer fields. Idempotent.
+     void build_views();
+ };
+diff --git a/src/engine/EngineDataManager.cpp b/src/engine/EngineDataManager.cpp
+index e985633b..5c5c1fc0 100644
+--- a/src/engine/EngineDataManager.cpp
++++ b/src/engine/EngineDataManager.cpp
+@@ -73,6 +73,7 @@ void engine_setup_data_manager(
+     engine().optim.projective_step_one_center = engine().optim.projective_step_photometric = false;
+     engine().projective_centers_host = std::move(centers);
+ 
++    engine_enable_gt_prefetch(cfg);
+     engine().dm = std::make_unique<DataManager>(
+         std::move(cfg), std::move(camera_models), std::move(camera_distortions),
+         std::move(image_filenames),  std::move(mask_filenames),
+@@ -392,7 +393,9 @@ std::map<std::string, float> engine_train_step_managed(
+                 camera_model_to_string(b.model),
+                 camera_distortion_to_string(b.distortion),
+                 b.viewmats_view, b.intrins_view, b.dist_coeffs_view,
+-                b.rgb_view, b.depth_view, b.normal_view, b.mask_view,
++                b.device_hold ? b.rgb_device : b.rgb_view,
++                b.depth_view, b.normal_view,
++                b.device_hold ? b.mask_device : b.mask_view,
+                 bilagrid_cam_indices,
+                 cfg);
+         }
+@@ -446,10 +449,10 @@ std::map<std::string, float> engine_train_step_managed(
+         hs.viewmats     = b.viewmats_view;
+         hs.intrins      = b.intrins_view;
+         hs.dist_coeffs  = b.dist_coeffs_view;
+-        hs.gt_rgb       = b.rgb_view;
++        hs.gt_rgb       = b.device_hold ? b.rgb_device : b.rgb_view;
+         hs.gt_depth     = b.depth_view;
+         hs.gt_normal    = b.normal_view;
+-        hs.gt_alpha     = b.mask_view;
++        hs.gt_alpha     = b.device_hold ? b.mask_device : b.mask_view;
+         hs.bilagrid_cam_indices = TorchTensorView(
+             (uint64_t)bg_bufs[i].data(), 4, {(int64_t)b.num, 1LL});
+         hsubs.push_back(std::move(hs));
+diff --git a/src/engine/EngineInternal.h b/src/engine/EngineInternal.h
+index 5a0e7405..e536ff57 100644
+--- a/src/engine/EngineInternal.h
++++ b/src/engine/EngineInternal.h
+@@ -39,6 +39,12 @@ void engine_max_weight_begin_step(int step, int max_steps, const DensifyConfig&
+ // A save submitted while one is set keeps that gate; pass {} to clear.
+ void engine_set_checkpoint_writer_gate(std::function<void()> gate);
+ 
++// Lets the data manager put a step's pictures on the device before the step
++// starts, and says whether `ptr` is in one of them (GtPrefetch.cpp).
++struct DataManagerConfig;
++void engine_enable_gt_prefetch(DataManagerConfig& cfg);
++bool engine_gt_is_prefetched(const void* ptr);
++
+ // Hands the current image size's binning to the search (engine_bin_tile_observe);
+ // a training step calls it before its forward, so the search starts coarse.
+ void engine_bin_tile_claim();
+diff --git a/src/engine/EngineOptim.cpp b/src/engine/EngineOptim.cpp
+index 5811584c..88f86e46 100644
+--- a/src/engine/EngineOptim.cpp
++++ b/src/engine/EngineOptim.cpp
+@@ -720,7 +720,9 @@ void engine_optim_step(int step, const OptimConfig& cfg) {
+     // dispatcher isn't active (single-batch training) these stay at the
+     // defaults (1.0f, false) and the kernels behave exactly as before.
+     const float grad_scale = engine().optim.grad_scale;
+-    const bool  zero_grad  = engine().optim.zero_grad_in_optim;
++    // Not zeroed here: the next step's first camera clears the buffers anyway
++    // (skip_grad_zero), and clearing them twice is their size in writes again.
++    const bool  zero_grad  = false;
+ 
+     // Same collapse of the two flags FPBO makes, so the DC/SH kernels below
+     // move colour exactly the way the fused path does.
+diff --git a/src/engine/EngineSetup.cpp b/src/engine/EngineSetup.cpp
+index ceeb4fc5..f19c016e 100644
+--- a/src/engine/EngineSetup.cpp
++++ b/src/engine/EngineSetup.cpp
+@@ -135,6 +135,8 @@ static TorchTensorView _upload_gt_rgb(const TorchTensorView& src) {
+     if (ptr == 0) return TorchTensorView();
+     if (std::get<1>(src) != 1 || engine().color_space.image_enabled)
+         return _dt3d_tv(_hv_to_dt3d_gt<float3>(src, PoolSlot::GtRgb, "rgb"));
++    // The batch keeps a prefetched one until the next step is taken.
++    if (engine_gt_is_prefetched((const void*)ptr)) return src;
+     size_t n = 1;
+     for (int64_t d : std::get<2>(src)) n *= (size_t)d;
+     uint8_t* dst = DevicePool::global().acquire<uint8_t>(PoolSlot::GtRgb, n);
+diff --git a/src/engine/GtPrefetch.cpp b/src/engine/GtPrefetch.cpp
+new file mode 100644
+index 00000000..9c59c971
+--- /dev/null
++++ b/src/engine/GtPrefetch.cpp
+@@ -0,0 +1,173 @@
++// Training batches on the device before their step starts (CUDA).
++//
++// The step used to copy each picture from the batch's pageable host buffer as
++// it came to it, with the GPU idle meanwhile: about 2 ms for 1440 x 1440 with
++// its mask on an L4, against 13 ms of kernels. Here the decode worker that
++// finishes a step copies it, through pinned memory and on a stream of its own,
++// while the GPU trains on the steps before.
++//
++// SS_GT_PREFETCH=0 turns it off. Device memory: 4 bytes a pixel for every
++// picture of the steps in the pipeline (prefetch_batches + 2). If that cannot
++// be had, the step copies its pictures itself as before.
++
++#include "backend/api/BackendRuntime.h"
++#include "data/DataManager.h"
++#include "engine/EngineInternal.h"
++
++#ifndef SS_BACKEND_VULKAN
++
++#include <cuda_runtime.h>
++
++#include <algorithm>
++#include <cstring>
++#include <memory>
++#include <mutex>
++#include <vector>
++
++namespace {
++
++struct Buffer {
++    uint8_t* ptr = nullptr;
++    size_t bytes = 0;
++    cudaEvent_t done = nullptr;     // the last step that read it has finished
++};
++
++struct Uploader {
++    static constexpr size_t kChunk = size_t(8) << 20;
++
++    std::mutex buffers_mutex;
++    std::vector<std::unique_ptr<Buffer>> all;
++    std::vector<Buffer*> idle;
++
++    std::mutex copy_mutex;          // the members below
++    cudaStream_t stream = nullptr;
++    uint8_t* staging[2] = {};
++    cudaEvent_t staged[2] = {};
++    bool failed = false;
++
++    bool ready() {
++        if (stream || failed) return !failed;
++        // Non-blocking: the default stream's kernels must not wait for it.
++        failed = cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) != cudaSuccess;
++        for (int i = 0; i < 2 && !failed; ++i) {
++            staging[i] = (uint8_t*)backend::host_malloc_pinned(kChunk);
++            failed = !staging[i] || cudaEventCreateWithFlags(&staged[i],
++                cudaEventBlockingSync | cudaEventDisableTiming) != cudaSuccess;
++        }
++        return !failed;
++    }
++
++    Buffer* acquire(size_t bytes) {
++        Buffer* b = nullptr;
++        {
++            std::lock_guard<std::mutex> lock(buffers_mutex);
++            if (idle.empty()) {
++                all.push_back(std::make_unique<Buffer>());
++                idle.push_back(all.back().get());
++            }
++            // The oldest one: its step has most likely finished.
++            auto fits = std::find_if(idle.begin(), idle.end(),
++                                     [&](Buffer* i) { return i->bytes >= bytes; });
++            if (fits == idle.end()) fits = idle.begin();
++            b = *fits;
++            idle.erase(fits);
++        }
++        if (!b->done && cudaEventCreateWithFlags(&b->done,
++                cudaEventBlockingSync | cudaEventDisableTiming) != cudaSuccess) {
++            b->done = nullptr;
++            give_back(b);
++            return nullptr;
++        }
++        cudaEventSynchronize(b->done);      // returns at once if never recorded
++        if (b->bytes < bytes) {
++            backend::device_free(b->ptr);
++            b->ptr = (uint8_t*)backend::device_malloc(bytes);
++            b->bytes = b->ptr ? bytes : 0;
++        }
++        if (!b->ptr) {
++            give_back(b);
++            return nullptr;
++        }
++        return b;
++    }
++
++    void give_back(Buffer* b) {
++        std::lock_guard<std::mutex> lock(buffers_mutex);
++        idle.push_back(b);
++    }
++
++    bool copy(uint8_t* dst, const std::vector<uint8_t>& src, int& turn) {
++        for (size_t at = 0; at < src.size(); at += kChunk, turn ^= 1) {
++            const size_t n = std::min(kChunk, src.size() - at);
++            if (cudaEventSynchronize(staged[turn]) != cudaSuccess) return false;
++            std::memcpy(staging[turn], src.data() + at, n);
++            if (cudaMemcpyAsync(dst + at, staging[turn], n, cudaMemcpyHostToDevice,
++                                stream) != cudaSuccess ||
++                cudaEventRecord(staged[turn], stream) != cudaSuccess)
++                return false;
++        }
++        return true;
++    }
++};
++
++// Never destroyed: a batch may give its buffer back during static destruction.
++Uploader& uploader() {
++    static Uploader* u = new Uploader;
++    return *u;
++}
++
++void upload(DecodedBatch& b) {
++    // The warp path converts from the host buffer as it uploads.
++    if (b.K > 1 || !b.input_source_models.empty() || b.rgb_dtype != PixelDType::UINT8 ||
++        std::get<0>(b.rgb_view) == 0 || !backend::device_bind())
++        return;
++    Uploader& u = uploader();
++    std::lock_guard<std::mutex> lock(u.copy_mutex);
++    if (!u.ready()) return;
++    const size_t mask_at = (b.rgb_buffer.size() + 255) / 256 * 256;
++    Buffer* buffer = u.acquire(mask_at + b.mask_buffer.size());
++    if (!buffer) return;
++    int turn = 0;
++    bool ok = u.copy(buffer->ptr, b.rgb_buffer, turn) &&
++              u.copy(buffer->ptr + mask_at, b.mask_buffer, turn);
++    for (cudaEvent_t e : u.staged) ok = cudaEventSynchronize(e) == cudaSuccess && ok;
++    if (!ok) {
++        u.failed = true;
++        u.give_back(buffer);
++        return;
++    }
++    // Dropped on the training thread when it takes the next step, after it has
++    // launched every kernel that reads this one.
++    b.device_hold = std::shared_ptr<void>(buffer->ptr, [buffer](void*) {
++        backend::device_bind();
++        cudaEventRecord(buffer->done, nullptr);
++        uploader().give_back(buffer);
++    });
++    b.rgb_device = TorchTensorView((uint64_t)buffer->ptr, 1, std::get<2>(b.rgb_view));
++    if (std::get<0>(b.mask_view) != 0)
++        b.mask_device = TorchTensorView((uint64_t)(buffer->ptr + mask_at), 1,
++                                        std::get<2>(b.mask_view));
++}
++
++}  // namespace
++
++void engine_enable_gt_prefetch(DataManagerConfig& cfg) {
++    const char* v = spirula::env("GT_PREFETCH");
++    if (!v || !*v || v[0] != '0') cfg.on_ready = upload;
++}
++
++bool engine_gt_is_prefetched(const void* ptr) {
++    Uploader& u = uploader();
++    std::lock_guard<std::mutex> lock(u.buffers_mutex);
++    for (const auto& b : u.all)
++        if ((const uint8_t*)ptr >= b->ptr && (const uint8_t*)ptr < b->ptr + b->bytes)
++            return true;
++    return false;
++}
++
++#else
++
++void engine_enable_gt_prefetch(DataManagerConfig&) {}
++bool engine_gt_is_prefetched(const void*) { return false; }
++
++#endif
+-- 
+2.56.1
+

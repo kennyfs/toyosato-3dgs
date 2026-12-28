@@ -1,0 +1,80 @@
+From 7efa595cbb5a8cc274e4dd03c75d4f5d817f92c2 Mon Sep 17 00:00:00 2001
+From: kennyfs <kennyfs>
+Date: Sun, 27 Dec 2026 15:03:34 +0800
+Subject: [PATCH 12/25] msloss_parity: MSLOSS_PLAIN=1 covers RGB L1 + alpha
+ supervision alone
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_015ExfGHjGhu7wK416K5kQ1u
+---
+ src/backend/tests/msloss_parity.cpp | 16 ++++++++++++++++
+ 1 file changed, 16 insertions(+)
+
+diff --git a/src/backend/tests/msloss_parity.cpp b/src/backend/tests/msloss_parity.cpp
+index 23f171e3..53149212 100644
+--- a/src/backend/tests/msloss_parity.cpp
++++ b/src/backend/tests/msloss_parity.cpp
+@@ -16,6 +16,7 @@
+ #include <array>
+ #include <cmath>
+ #include <cstdio>
++#include <cstdlib>
+ #include <cstring>
+ #include <fstream>
+ #include <limits>
+@@ -83,6 +84,13 @@ TorchTensorView ttv_null() {
+ // One multi-scale loss configuration.
+ // ---------------------------------------------------------------------------
+ 
++// MSLOSS_PLAIN=1: the cases with rgb and Ts alone, weighted as a plain run is
++// (RGB L1 and alpha supervision), with the gradient of Ts.
++bool plain_run() {
++    static const bool on = std::getenv("MSLOSS_PLAIN") != nullptr;
++    return on;
++}
++
+ struct MsCfg {
+     const char* name;
+     int64_t B, H, W;
+@@ -105,6 +113,7 @@ struct MsCfg {
+ };
+ 
+ void run_ms_cfg(Rng& r, const MsCfg& c) {
++    if (plain_run() && !c.minimal) return;
+     const int64_t np = c.B * c.H * c.W;
+     const int64_t Hd = c.Hd ? c.Hd : c.H, Wd = c.Wd ? c.Wd : c.W;
+     const int64_t Hn = c.Hn ? c.Hn : c.H, Wn = c.Wn ? c.Wn : c.W;
+@@ -210,6 +219,10 @@ void run_ms_cfg(Rng& r, const MsCfg& c) {
+ 
+     std::array<float, (int)LossWeightIndex::length> weights{};
+     for (auto& w : weights) w = r.uf(0.1f, 1.0f);
++    if (plain_run())
++        for (int i = 0; i < (int)LossWeightIndex::length; ++i)
++            if (i != (int)LossWeightIndex::RgbSupL1 && i != (int)LossWeightIndex::AlphaSup)
++                weights[i] = 0.0f;
+     const float w_ssim = r.uf(0.1f, 0.5f);
+ 
+     float* v_losses = upload(r.vec((int)LossIndex::length, -1.0f, 1.0f));
+@@ -218,9 +231,11 @@ void run_ms_cfg(Rng& r, const MsCfg& c) {
+     const int n_grads = c.minimal ? 1 : 13;
+     std::vector<bool> needs(13, !c.minimal);
+     needs[0] = true;
++    needs[7] = needs[7] || plain_run();
+ 
+     PerPixelGrads grads = {};
+     grads.v_render_rgb = ttv(alloc_zero<float>(3 * np), {c.B, c.H, c.W, 3});
++    if (plain_run()) grads.v_render_Ts = ttv(alloc_zero<float>(np), {c.B, c.H, c.W, 1});
+     if (!c.minimal) {
+         grads.v_ref_rgb = ttv(alloc_zero<float>(3 * np), {c.B, c.H, c.W, 3});
+         grads.v_render_depth = ttv(alloc_zero<float>(np), {c.B, c.H, c.W, 1});
+@@ -291,6 +306,7 @@ void run_ms_cfg(Rng& r, const MsCfg& c) {
+         readback_f(g_tight, (const float*)std::get<0>(grads.v_median_depth), np);
+         readback_f(g_tight, (const float*)std::get<0>(grads.v_median_normal), 3 * np);
+     }
++    if (plain_run()) readback_f(g_tight, (const float*)std::get<0>(grads.v_render_Ts), np);
+     if (c.loss_map_mode != (int)DensifyLossMapMode::None)
+         readback_f(g_tight, loss_map_out, np);
+     g_loose.push_back(lv.rgb_loss);
+-- 
+2.56.1
+

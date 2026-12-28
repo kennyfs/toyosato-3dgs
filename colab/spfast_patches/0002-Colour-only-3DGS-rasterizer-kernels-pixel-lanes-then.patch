@@ -1,0 +1,493 @@
+From 84c705c9241f5c5f07d1916418c8a50472413446 Mon Sep 17 00:00:00 2001
+From: kennyfs <kennyfs>
+Date: Sun, 27 Dec 2026 13:14:47 +0800
+Subject: [PATCH 02/25] Colour-only 3DGS rasterizer kernels: pixel lanes, then
+ splat lanes
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_015ExfGHjGhu7wK416K5kQ1u
+---
+ src/backend/tests/raster_bench.cpp            |   8 +-
+ .../raster/RasterizationColor_kernel.cuh      | 358 ++++++++++++++++++
+ .../raster/RasterizationEval3DBwd_kernel.cuh  |  19 +
+ .../raster/RasterizationEval3DFwd_kernel.cuh  |  16 +
+ 4 files changed, 399 insertions(+), 2 deletions(-)
+ create mode 100644 src/kernels/raster/RasterizationColor_kernel.cuh
+
+diff --git a/src/backend/tests/raster_bench.cpp b/src/backend/tests/raster_bench.cpp
+index 3bea134c..8d7fd9ba 100644
+--- a/src/backend/tests/raster_bench.cpp
++++ b/src/backend/tests/raster_bench.cpp
+@@ -1,5 +1,6 @@
+ // Fixed-input raster timing across footprint and tile-list distributions.
+ // raster_bench [N] [iters] [macro_log2] [cut] [scene] [2d|3dgut] [W] [H] [dist] [dump|-] [depth_grad]
++// depth_grad 0 is the colour-only training case: no depth out either, densify mode Sum.
+ 
+ #include <backend/tests/DistortionFixture.h>
+ #include <kernels/projection/ProjectionPackedFwd.cuh>
+@@ -207,7 +208,7 @@ int main(int argc, char** argv) {
+     RenderOutput::TensorTuple v_renders{t3f3(d_v_rgb), depth_grad ? t3f1(d_v_depth) : DeviceTensor3D<float>{},
+                                         DeviceTensor3D<float3>{}};
+ 
+-    const DensifyAccumMode aw = DensifyAccumMode::Avg;
++    const DensifyAccumMode aw = depth_grad ? DensifyAccumMode::Avg : DensifyAccumMode::Sum;
+ 
+     auto fwd = [&] {
+         if (eval3d)
+@@ -217,7 +218,7 @@ int main(int argc, char** argv) {
+                 tile_offsets, flatten_ids, macro_log2, dt, false, true, SplatScoreRender{});
+         return rasterize_to_pixels_3dgs_fwd(N, splats, splats_s, gauss_ids, W,
+                                             H, tile_offsets, flatten_ids,
+-                                            macro_log2, dt, false, true,
++                                            macro_log2, dt, false, depth_grad,
+                                             SplatScoreRender{}, cut);
+     };
+     auto rout = fwd();
+@@ -290,6 +291,9 @@ int main(int argc, char** argv) {
+         for (const auto& t : v_screen) if (t.data_ptr()) dump(t.data_ptr(), t.numel());
+         dump(v_weight.data_ptr(), v_weight.size());
+         dump(d_mw, N);
++        dump((const float*)std::get<0>(std::get<0>(rout)).data_ptr(), 3 * n_pix);
++        dump(std::get<1>(rout).data_ptr(), n_pix);
++        dump((const float*)std::get<2>(rout).data_ptr(), n_pix);
+         if (!f || check_error("dump")) return 1;
+     }
+     return 0;
+diff --git a/src/kernels/raster/RasterizationColor_kernel.cuh b/src/kernels/raster/RasterizationColor_kernel.cuh
+new file mode 100644
+index 00000000..557363cd
+--- /dev/null
++++ b/src/kernels/raster/RasterizationColor_kernel.cuh
+@@ -0,0 +1,358 @@
++#pragma once
++
++// The 2D (3DGS) rasterizer's training case by itself: colour and transmittance
++// only -- no depth gradient, median, distortion or score. Same splats, order
++// and thresholds as RasterizationEval3D{Fwd,Bwd}_kernel.cuh, whose wrappers
++// choose these kernels. One warp a micro tile of 8 x 8 pixels, in two halves
++// of 32: a lane is a pixel, and what a splat needs once is read once for both.
++
++#include <core/Common.cuh>
++#include "core/Env.h"
++#include "primitives/Primitive.cuh"
++
++static_assert(TILE_SIZE_X == 8 && TILE_SIZE_Y == 8);
++
++// SS_RASTER_COLOR=0 keeps the general kernels.
++inline bool raster_color_on() {
++    static const bool on = [] {
++        const char* v = spirula::env("RASTER_COLOR");
++        return v == nullptr || std::atoi(v) != 0;
++    }();
++    return on;
++}
++
++// Primitive3DGS::kernel_vis as alpha = e^-sigma * opac * inv - opac * off.
++struct KernelCut {
++    float inv, off;
++    __device__ __forceinline__ explicit KernelCut(float cut) {
++        const float ec = cut > 0.0f ? __expf(-cut) : 0.0f;
++        inv = 1.0f / (1.0f - ec);
++        off = ec * inv;
++    }
++};
++
++// A splat as the pixel loops read it: the centre from the tile's first pixel
++// centre, half the conic's diagonal, the opacity with the cut folded in. All
++// zero is a splat that no pixel takes, which fills up a batch.
++struct ColorSplat {
++    float4 a;   // x, y, conic.x / 2, conic.y
++    float4 b;   // conic.z / 2, opac * inv, opac * off, r
++    float4 c;   // g, b, list index, opac
++};
++
++// The splats of a macro tile's list that reach one micro tile, 32 at a time
++// and in list order (kStep 1) or against it (-1). Shared memory holds list
++// indices; a splat's row is read again when its batch comes.
++template<typename SplatPrimitive, int kStep>
++struct ColorSplatScan {
++    const typename SplatPrimitive::ScreenBuffer& sbuffer;
++    const int32_t* __restrict__ flatten_ids;
++    int32_t* found;         // [64], shared
++    int32_t at, start, end; // next entry, the list's range
++    float bx, by, kernel_cut;
++    int have = 0;
++
++    __device__ __forceinline__ bool more() const {
++        return kStep > 0 ? at < end : at >= start;
++    }
++    // Lane l's own splat, or -1 past the last.
++    __device__ __forceinline__ int32_t next(uint32_t lane, int& n) {
++        while (have < 32 && more()) {
++            const int32_t idx = at + kStep * (int32_t)lane;
++            bool hit = kStep > 0 ? idx < end : idx >= start;
++            if (hit) {
++                const int64_t sid = flatten_ids[idx];
++                const float opac = sbuffer.opac(sid);
++                hit = opac > ALPHA_THRESHOLD;
++                if (hit) {
++                    const float2 xy = sbuffer.xy(sid);
++                    const float3 conic = sbuffer.conic(sid);
++                    const float k = 0.5f / kernel_reach(opac, kernel_cut);
++                    hit = ellipse_box_overlap_test({conic.x * k, conic.y * k, conic.z * k},
++                        bx - xy.x, bx + 8.0f - xy.x, by - xy.y, by + 8.0f - xy.y);
++                }
++            }
++            const uint32_t hits = __ballot_sync(~0u, hit);
++            if (hit) found[have + __popc(hits & ((1u << lane) - 1u))] = idx;
++            have += __popc(hits);
++            at += kStep * 32;
++        }
++        __syncwarp();
++        n = min(have, 32);
++        const int32_t mine = (int)lane < n ? found[lane] : -1;
++        have -= n;
++        if (have > 0) {
++            const int32_t rest = found[32 + lane];
++            __syncwarp();
++            found[lane] = rest;
++        }
++        __syncwarp();
++        return mine;
++    }
++    __device__ __forceinline__ ColorSplat load(int32_t idx, const KernelCut& kc) const {
++        ColorSplat s = {{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}};
++        if (idx >= 0) {
++            const int64_t sid = flatten_ids[idx];
++            const float2 xy = sbuffer.xy(sid);
++            const float3 conic = sbuffer.conic(sid), rgb = sbuffer.rgb(sid);
++            const float opac = sbuffer.opac(sid);
++            s.a = {xy.x - bx - 0.5f, xy.y - by - 0.5f, 0.5f * conic.x, conic.y};
++            s.b = {0.5f * conic.z, opac * kc.inv, opac * kc.off, rgb.x};
++            s.c = {rgb.y, rgb.z, __int_as_float(idx), opac};
++        }
++        return s;
++    }
++};
++
++template<typename SplatPrimitive>
++__global__ void __launch_bounds__(32) raster_color_fwd_kernel(
++    const uint32_t I, const uint32_t n_isects,
++    const typename SplatPrimitive::ScreenBuffer sbuffer,
++    const uint32_t image_width, const uint32_t image_height,
++    const uint32_t tile_width, const uint32_t tile_height, const int macro_log2,
++    const int32_t* __restrict__ tile_offsets, const int32_t* __restrict__ flatten_ids,
++    float3* __restrict__ render_rgb, float* __restrict__ render_Ts,
++    int32_t* __restrict__ last_ids, const float kernel_cut
++) {
++    constexpr int kB = 8;
++    __shared__ __align__(16) ColorSplat list[32];
++    __shared__ int32_t found[64];
++    const uint32_t lane = threadIdx.x;
++    const uint32_t image_id = blockIdx.x, my = blockIdx.y, mx = blockIdx.z;
++    const uint32_t tile_id = (my >> macro_log2) * tile_width + (mx >> macro_log2);
++    const size_t base = (size_t)image_id * image_height * image_width;
++    tile_offsets += image_id * tile_height * tile_width;
++    const int32_t start = tile_offsets[tile_id];
++    const int32_t end = image_id == I - 1 && tile_id == tile_width * tile_height - 1
++        ? (int32_t)n_isects : tile_offsets[tile_id + 1];
++
++    const uint32_t x = mx * 8 + (lane & 7), y = my * 8 + (lane >> 3);
++    const float fx = (float)(lane & 7), fy = (float)(lane >> 3);
++    const KernelCut kc(kernel_cut);
++    ColorSplatScan<SplatPrimitive, 1> scan{sbuffer, flatten_ids, found, start, start, end,
++                                          (float)(mx * 8), (float)(my * 8), kernel_cut};
++    float3 C[2] = {{0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}};
++    float T[2] = {1.0f, 1.0f};
++    int32_t last[2] = {0, 0};
++    bool done[2] = {x >= image_width || y >= image_height,
++                    x >= image_width || y + 4 >= image_height};
++
++    while (true) {
++        int n;
++        const int32_t mine = scan.next(lane, n);
++        if (n == 0) break;
++        list[lane] = scan.load(mine, kc);
++        __syncwarp();
++        for (int from = 0; from < n; from += kB) {
++            #pragma unroll
++            for (int i = 0; i < kB; ++i) {
++                const float4 a = list[from + i].a, b = list[from + i].b, c = list[from + i].c;
++                const float dx = a.x - fx;
++                #pragma unroll
++                for (int h = 0; h < 2; ++h) {
++                    const float dy = a.y - fy - 4.0f * h;
++                    const float sigma = dx * (a.z * dx + a.w * dy) + b.x * dy * dy;
++                    const float alpha = fminf(__expf(-sigma) * b.y - b.z, 0.999f);
++                    const float w = alpha * T[h], next = T[h] - w;
++                    const bool take = (alpha > ALPHA_THRESHOLD) & (sigma >= 0.0f) & !done[h];
++                    const bool in = take & (next > 1e-4f);
++                    const float wt = in ? w : 0.0f;
++                    done[h] = done[h] | (take & !(next > 1e-4f));
++                    C[h].x += b.w * wt;
++                    C[h].y += c.x * wt;
++                    C[h].z += c.y * wt;
++                    T[h] -= wt;
++                    last[h] = in ? __float_as_int(c.z) : last[h];
++                }
++            }
++        }
++        if (__all_sync(~0u, done[0] && done[1])) break;
++    }
++
++    #pragma unroll
++    for (int h = 0; h < 2; ++h) {
++        if (x >= image_width || y + 4 * h >= image_height) continue;
++        const size_t p = base + (size_t)(y + 4 * h) * image_width + x;
++        render_rgb[p] = C[h];
++        render_Ts[p] = T[h];
++        last_ids[p] = last[h];
++    }
++}
++
++// Backward, back to front in batches of 8 splats. Pixels first: every lane
++// undoes its pixel splat by splat and leaves three numbers per (splat, pixel)
++// in shared memory. Then splats: 4 lanes a splat, a quarter of the pixels
++// each, sum them up. Row i is stored at column lane ^ 4 i, so that neither
++// pass has two lanes on one bank.
++template<typename SplatPrimitive, DensifyAccumMode accum_mode>
++__global__ void __launch_bounds__(32) raster_color_bwd_kernel(
++    const uint32_t I, const uint32_t N, const uint32_t n_isects,
++    const uint32_t* __restrict__ gaussian_ids,
++    const typename SplatPrimitive::ScreenBuffer sbuffer,
++    const uint32_t image_width, const uint32_t image_height,
++    const uint32_t tile_width, const uint32_t tile_height, const int macro_log2,
++    const int32_t* __restrict__ tile_offsets, const int32_t* __restrict__ flatten_ids,
++    const float* __restrict__ render_Ts, const int32_t* __restrict__ last_ids,
++    const float* __restrict__ accum_weight_map,
++    const float3* __restrict__ v_render_rgb, const float* __restrict__ v_render_Ts,
++    typename SplatPrimitive::ScreenBuffer v_sbuffer,
++    float* __restrict__ o_accum_weight, float* __restrict__ o_accum_weight_den,
++    float* __restrict__ o_max_weight, const float max_weight_scale, const float kernel_cut
++) {
++    constexpr int kB = 8;
++    constexpr bool kAccum = accum_any(accum_mode);
++    __shared__ __align__(16) ColorSplat list[32];
++    __shared__ int32_t found[64];
++    __shared__ __align__(16) float4 pix[64];     // the colour gradient, the densify weight
++    __shared__ float mat[3][kB * 32];
++    const uint32_t lane = threadIdx.x;
++    const uint32_t image_id = blockIdx.x, my = blockIdx.y, mx = blockIdx.z;
++    const uint32_t tile_id = (my >> macro_log2) * tile_width + (mx >> macro_log2);
++    const size_t base = (size_t)image_id * image_height * image_width;
++    tile_offsets += image_id * tile_height * tile_width;
++
++    const uint32_t x = mx * 8 + (lane & 7), y = my * 8 + (lane >> 3);
++    const float fx = (float)(lane & 7), fy = (float)(lane >> 3);
++    float T[2], vT[2];
++    float3 vc[2];
++    int32_t last[2];
++    #pragma unroll
++    for (int h = 0; h < 2; ++h) {
++        const bool in = x < image_width && y + 4 * h < image_height;
++        const size_t p = base + (size_t)(y + 4 * h) * image_width + x;
++        T[h] = 1.0f;
++        vT[h] = 0.0f;
++        vc[h] = {0.0f, 0.0f, 0.0f};
++        last[h] = in ? last_ids[p] : -1;
++        float a = 0.0f;
++        if (last[h] >= 0) {
++            T[h] = render_Ts[p];
++            vT[h] = v_render_Ts[p];
++            vc[h] = v_render_rgb[p];
++            if (kAccum) a = accum_weight_map[p];
++            else if (o_max_weight == nullptr && vT[h] == 0.0f && vc[h].x == 0.0f &&
++                     vc[h].y == 0.0f && vc[h].z == 0.0f)
++                last[h] = -1;
++        }
++        pix[h * 32 + lane] = {vc[h].x, vc[h].y, vc[h].z, a};
++    }
++    int32_t deepest = max(last[0], last[1]);
++    #pragma unroll
++    for (int d = 16; d > 0; d >>= 1) deepest = max(deepest, __shfl_xor_sync(~0u, deepest, d));
++    if (deepest < 0) return;
++    const int32_t start = tile_offsets[tile_id];
++    const int32_t end = image_id == I - 1 && tile_id == tile_width * tile_height - 1
++        ? (int32_t)n_isects : tile_offsets[tile_id + 1];
++    const KernelCut kc(kernel_cut);
++    ColorSplatScan<SplatPrimitive, -1> scan{sbuffer, flatten_ids, found, min(end - 1, deepest),
++                                           start, end, (float)(mx * 8), (float)(my * 8), kernel_cut};
++    const int mine = lane & 7, q = lane >> 3;
++    while (true) {
++        // Lane l takes splat l of the batch and ends up with its sums.
++        int n;
++        const int32_t idx = scan.next(lane, n);
++        if (n == 0) break;
++        const ColorSplat own = scan.load(idx, kc);
++        list[lane] = own;
++        __syncwarp();
++        float4 s0 = {0.0f, 0.0f, 0.0f, 0.0f};   // g x, g y, g x x, g x y
++        float4 s1 = {0.0f, 0.0f, 0.0f, 0.0f};   // g y y, opacity, weight, largest
++        float3 s2 = {0.0f, 0.0f, 0.0f};         // colour
++        for (int sub = 0; sub * kB < n; ++sub) {
++            const ColorSplat* batch = list + sub * kB;
++            float4 r0 = {0.0f, 0.0f, 0.0f, 0.0f}, r1 = {0.0f, 0.0f, 0.0f, 0.0f};
++            float3 r2 = {0.0f, 0.0f, 0.0f};
++            const float2 at_xy = *(const float2*)&batch[mine].a;
++            #pragma unroll
++            for (int h = 0; h < 2; ++h) {
++                #pragma unroll
++                for (int i = 0; i < kB; ++i) {
++                    const float4 a = batch[i].a, b = batch[i].b, c = batch[i].c;
++                    const float dx = a.x - fx, dy = a.y - fy - 4.0f * h;
++                    const float sigma = dx * (a.z * dx + a.w * dy) + b.x * dy * dy;
++                    const float full = __expf(-sigma) * b.y - b.z;
++                    const float clipped = fminf(full, 0.999f);
++                    // Not taken is alpha 0, which leaves the pixel as it is.
++                    const bool take = (clipped > ALPHA_THRESHOLD) & (sigma >= 0.0f) &
++                                      (__float_as_int(c.z) <= last[h]);
++                    const float alpha = take ? clipped : 0.0f;
++                    const float d = b.w * vc[h].x + c.x * vc[h].y + c.y * vc[h].z - vT[h];
++                    T[h] *= __fdividef(1.0f, 1.0f - alpha);
++                    vT[h] += alpha * d;
++                    const float va = T[h] * d, o = va * alpha;
++                    const bool open = take & (full <= 0.999f);
++                    const int m = i * 32 + (lane ^ (4 * i));
++                    mat[0][m] = alpha * T[h];
++                    mat[1][m] = open ? va * b.z + o : 0.0f;
++                    mat[2][m] = open ? o : 0.0f;
++                }
++                __syncwarp();
++                const int row = mine * 36 + q;
++                #pragma unroll
++                for (int i = 0; i < 8; ++i) {
++                    const int m = row ^ (4 * i);
++                    const float w = mat[0][m], g = mat[1][m], o = mat[2][m];
++                    const float4 v = pix[h * 32 + 4 * i + q];
++                    const float dx = at_xy.x - (float)q - 4.0f * (i & 1);
++                    const float dy = at_xy.y - (float)(4 * h + (i >> 1));
++                    const float gx = g * dx, gy = g * dy;
++                    r0.x += gx;
++                    r0.y += gy;
++                    r0.z += gx * dx;
++                    r0.w += gx * dy;
++                    r1.x += gy * dy;
++                    r1.y += o;
++                    r2.x += w * v.x;
++                    r2.y += w * v.y;
++                    r2.z += w * v.z;
++                    r1.w = fmaxf(r1.w, w);
++                    if constexpr (accum_mode == DensifyAccumMode::Max)
++                        r1.z = fmaxf(r1.z, w * v.w);
++                    else if constexpr (kAccum)
++                        r1.z += w * v.w;
++                }
++                __syncwarp();
++            }
++            #pragma unroll
++            for (int d = 8; d < 32; d <<= 1) {
++                r0.x += __shfl_xor_sync(~0u, r0.x, d);
++                r0.y += __shfl_xor_sync(~0u, r0.y, d);
++                r0.z += __shfl_xor_sync(~0u, r0.z, d);
++                r0.w += __shfl_xor_sync(~0u, r0.w, d);
++                r1.x += __shfl_xor_sync(~0u, r1.x, d);
++                r1.y += __shfl_xor_sync(~0u, r1.y, d);
++                if constexpr (accum_mode == DensifyAccumMode::Max)
++                    r1.z = fmaxf(r1.z, __shfl_xor_sync(~0u, r1.z, d));
++                else if constexpr (kAccum)
++                    r1.z += __shfl_xor_sync(~0u, r1.z, d);
++                r1.w = fmaxf(r1.w, __shfl_xor_sync(~0u, r1.w, d));
++                r2.x += __shfl_xor_sync(~0u, r2.x, d);
++                r2.y += __shfl_xor_sync(~0u, r2.y, d);
++                r2.z += __shfl_xor_sync(~0u, r2.z, d);
++            }
++            if (q == sub) {
++                s0 = r0;
++                s1 = r1;
++                s2 = r2;
++            }
++        }
++        // A splat over the tile that no pixel took has nothing to write.
++        if (idx >= 0 && s1.w > 0.0f) {
++            const int64_t sid = flatten_ids[idx];
++            const float cx = 2.0f * own.a.z, cy = own.a.w, cz = 2.0f * own.b.x;
++            atomicAddFVec(&v_sbuffer.xy(sid), float2{-(cx * s0.x + cy * s0.y),
++                                                     -(cy * s0.x + cz * s0.y)});
++            atomicAddFVec(&v_sbuffer.conic(sid), float3{-0.5f * s0.z, -s0.w, -0.5f * s1.x});
++            atomicAddFVec(&v_sbuffer.opac(sid), s1.y / own.c.w);
++            atomicAddFVec(&v_sbuffer.rgb(sid), s2);
++            const uint32_t wid = gaussian_ids ? gaussian_ids[sid] : (uint32_t)sid % N;
++            if constexpr (accum_mode == DensifyAccumMode::Max)
++                atomicMax(o_accum_weight + wid, s1.z);
++            else if constexpr (kAccum)
++                atomicAdd(o_accum_weight + wid, s1.z);
++            if (o_max_weight != nullptr)
++                atomicMax(o_max_weight + wid, s1.w * max_weight_scale);
++        }
++        __syncwarp();
++    }
++}
+diff --git a/src/kernels/raster/RasterizationEval3DBwd_kernel.cuh b/src/kernels/raster/RasterizationEval3DBwd_kernel.cuh
+index aded9b9a..00073213 100644
+--- a/src/kernels/raster/RasterizationEval3DBwd_kernel.cuh
++++ b/src/kernels/raster/RasterizationEval3DBwd_kernel.cuh
+@@ -35,6 +35,10 @@ namespace SlangProjectionUtils {
+ #define IS_EVAL3D 1
+ #endif
+ 
++#if !IS_EVAL3D
++#include "kernels/raster/RasterizationColor_kernel.cuh"
++#endif
++
+ 
+ constexpr uint SPLAT_BATCH_SIZE_NO_DISTORTION = WARP_SIZE;
+ constexpr uint SPLAT_BATCH_SIZE_WITH_DISTORTION = WARP_SIZE;
+@@ -797,6 +801,21 @@ void rasterize_to_pixels_bwd_kernel_wrapper(
+     float *__restrict__ v_viewmats // [B, C, 4, 4]
+ #endif
+ ) {
++#if !IS_EVAL3D
++    if constexpr (dist_type == DistortionType::None && !output_median &&
++                  accum_mode != DensifyAccumMode::Avg) {
++        if (raster_color_on() && v_render_output_buffer.depths == nullptr) {
++            const dim3 grid = {I, tile_height << macro_log2, tile_width << macro_log2};
++            raster_color_bwd_kernel<SplatPrimitive, accum_mode><<<grid, 32, 0, stream>>>(
++                I, N, n_isects, gaussian_ids, splat_sbuffer, image_width, image_height,
++                tile_width, tile_height, macro_log2, tile_offsets, flatten_ids,
++                render_Ts, last_ids, accum_weight_map_buffer,
++                v_render_output_buffer.rgbs, v_render_Ts, v_splat_sbuffer,
++                o_accum_weight, o_accum_weight_den, o_max_weight, max_weight_scale, kernel_cut);
++            return;
++        }
++    }
++#endif
+     dim3 threads = {dist_any(dist_type) ?
+         SPLAT_BATCH_SIZE_WITH_DISTORTION : SPLAT_BATCH_SIZE_NO_DISTORTION,
+         1, 1};
+diff --git a/src/kernels/raster/RasterizationEval3DFwd_kernel.cuh b/src/kernels/raster/RasterizationEval3DFwd_kernel.cuh
+index 17e74b51..b042c652 100644
+--- a/src/kernels/raster/RasterizationEval3DFwd_kernel.cuh
++++ b/src/kernels/raster/RasterizationEval3DFwd_kernel.cuh
+@@ -38,6 +38,10 @@ namespace SlangProjectionUtils {
+ #define IS_EVAL3D 1
+ #endif
+ 
++#if !IS_EVAL3D
++#include "kernels/raster/RasterizationColor_kernel.cuh"
++#endif
++
+ // One CUDA block per micro-tile (TILE_SIZE_X x TILE_SIZE_Y pixels, one thread
+ // per pixel). Binning is still done at the coarser macro-tile granularity, so a
+ // block reads its macro tile's gaussian range and culls the ones that miss its
+@@ -379,6 +383,18 @@ void rasterize_to_pixels_fwd_kernel_wrapper(
+     const SplatScoreRender score,
+     const float kernel_cut  // Primitive3DGS::kernel_vis; the 2D path only
+ ) {
++#if !IS_EVAL3D
++    if constexpr (dist_type == DistortionType::None && !output_median && !output_score) {
++        if (raster_color_on() && render_colors.depths == nullptr) {
++            const dim3 grid = {I, tile_height << macro_log2, tile_width << macro_log2};
++            raster_color_fwd_kernel<SplatPrimitive><<<grid, 32, 0, stream>>>(
++                I, n_isects, splat_sbuffer, image_width, image_height,
++                tile_width, tile_height, macro_log2, tile_offsets, flatten_ids,
++                render_colors.rgbs, render_Ts, last_ids, kernel_cut);
++            return;
++        }
++    }
++#endif
+     // One block per micro-tile. The macro tile spans 1 << macro_log2 micro
+     // tiles per axis, so the grid is the macro-tile grid scaled up by that.
+     dim3 threads = {TILE_AREA, 1, 1};
+-- 
+2.56.1
+

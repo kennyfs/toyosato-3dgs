@@ -1,0 +1,119 @@
+From b6c7c9f9fc147d4e160d1ed85eea8f61c431fa0c Mon Sep 17 00:00:00 2001
+From: kennyfs <kennyfs>
+Date: Sun, 27 Dec 2026 14:28:26 +0800
+Subject: [PATCH 08/25] Raster backward: the four lanes of a splat share out
+ its row of the gradient
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_015ExfGHjGhu7wK416K5kQ1u
+---
+ .../raster/RasterizationRows_kernel.cuh       | 77 ++++++++++++++-----
+ 1 file changed, 56 insertions(+), 21 deletions(-)
+
+diff --git a/src/kernels/raster/RasterizationRows_kernel.cuh b/src/kernels/raster/RasterizationRows_kernel.cuh
+index 3c346d16..6e90ddca 100644
+--- a/src/kernels/raster/RasterizationRows_kernel.cuh
++++ b/src/kernels/raster/RasterizationRows_kernel.cuh
+@@ -303,6 +303,7 @@ __global__ void __launch_bounds__(32) raster_rows_bwd_kernel(
+         ? (int32_t)n_isects : tile_offsets[tile + 1];
+     const UsedAt bits(start, end, tile, my, mx, macro_log2);
+     const float ec = kernel_cut > 0.0f ? __expf(-kernel_cut) : 0.0f;
++    const float cut_inv = KernelCut(kernel_cut).inv;
+     const int s = lane & 7, q = lane >> 3;
+     const float cx0 = (float)(mx * 8) + 0.5f, cy0 = (float)(my * 8 + q) + 0.5f;
+     int g = bits.groups - 1, have = 0;
+@@ -336,11 +337,9 @@ __global__ void __launch_bounds__(32) raster_rows_bwd_kernel(
+         }
+         la[lane] = a;
+         lb[lane] = {b.x, c.x, c.x * ec, c.y};
+-        lc[lane] = {c.z, c.w, __int_as_float(mine), 0.0f};
++        lc[lane] = {c.z, c.w, __int_as_float(mine),
++                    __int_as_float(mine >= 0 ? flatten_ids[mine] : -1)};
+         __syncwarp();
+-        float sx = 0.0f, sy = 0.0f, sxx = 0.0f, sxy = 0.0f, syy = 0.0f;
+-        float so = 0.0f, sw = 0.0f, top = 0.0f;
+-        float3 sc = {0.0f, 0.0f, 0.0f};
+         for (int sub = 0; sub * kB < n; ++sub) {
+             #pragma unroll
+             for (int i = 0; i < kB; ++i) {
+@@ -422,24 +421,60 @@ __global__ void __launch_bounds__(32) raster_rows_bwd_kernel(
+                 else if constexpr (kAccum)
+                     rw += __shfl_xor_sync(~0u, rw, d);
+             }
+-            if (q == sub) {
+-                sx = rx; sy = ry; sxx = rxx; sxy = rxy; syy = ryy;
+-                so = ro; sw = rw; top = rt; sc = rc;
++            // The four lanes of a splat hold the same sums. They share out its
++            // row of the gradient, ten floats side by side: a sector that one
++            // instruction touches in eight places is one transfer to the L2.
++            const float4 A = la[sub * kB + s], C = lc[sub * kB + s];
++            const float2 B = *(const float2*)&lb[sub * kB + s];     // c opac
++            const int32_t sid = __float_as_int(C.w);
++            static_assert(SCR2_XY == 0 && SCR2_CONIC == 2 && SCR2_OPAC == 5 &&
++                          SCR2_DEPTH == 6 && SCR2_RGB == 7);
++            float v0, v1;       // floats q and q + 4 of the row
++            if (q == 0) {
++                const float cx = A.z * (2.0f / kLog2E), cy = A.w * (1.0f / kLog2E);
++                v0 = -(cx * rx + cy * ry);
++                v1 = -0.5f * ryy;
++            } else if (q == 1) {
++                const float cy = A.w * (1.0f / kLog2E), cz = B.x * (2.0f / kLog2E);
++                v0 = -(cy * rx + cz * ry);
++                v1 = ro * cut_inv / B.y;
++            } else {
++                v0 = q == 2 ? -0.5f * rxx : -rxy;
++                v1 = q == 2 ? 0.0f : rc.x;
++            }
++            // First all eight of splats 0-3, then those of 4-7.
++            const bool high = s >= 4;
++            const float swapped = __shfl_xor_sync(~0u, high ? v0 : v1, 4);
++            const int32_t other = __shfl_xor_sync(~0u, sid, 4);
++            #pragma unroll
++            for (int part = 0; part < 2; ++part) {
++                const bool own = (part == 1) == high;
++                const int32_t to = own ? sid : other;
++                const float v = own ? (high ? v1 : v0) : swapped;
++                if (to >= 0 && v != 0.0f && isfinite(v))
++                    atomicAdd((float*)&v_sbuffer.xy(to) + q + (high ? 4 : 0), v);
++            }
++            if (sid >= 0) {
++                const uint32_t wid = gaussian_ids ? gaussian_ids[sid] : (uint32_t)sid % N;
++                float* add = q < 2 ? (float*)&v_sbuffer.xy(sid) + 8 + q : nullptr;
++                float w = q == 0 ? rc.y : rc.z;
++                float* peak = nullptr;
++                float m = rw;
++                if (q == 2) {
++                    if constexpr (accum_mode == DensifyAccumMode::Max) {
++                        peak = o_accum_weight + wid;
++                    } else if constexpr (kAccum) {
++                        add = o_accum_weight + wid;
++                        w = rw;
++                    }
++                }
++                if (q == 3 && o_max_weight != nullptr) {
++                    peak = o_max_weight + wid;
++                    m = rt * max_weight_scale;
++                }
++                if (add != nullptr && w != 0.0f && isfinite(w)) atomicAdd(add, w);
++                if (peak != nullptr && m > 0.0f) atomicMax((int*)peak, __float_as_int(m));
+             }
+-        }
+-        if (mine >= 0) {
+-            const int64_t sid = flatten_ids[mine];
+-            const float cx = a.z * (2.0f / kLog2E), cy = a.w * (1.0f / kLog2E), cz = b.x * (2.0f / kLog2E);
+-            atomicAddFVec(&v_sbuffer.xy(sid), float2{-(cx * sx + cy * sy), -(cy * sx + cz * sy)});
+-            atomicAddFVec(&v_sbuffer.conic(sid), float3{-0.5f * sxx, -sxy, -0.5f * syy});
+-            atomicAddFVec(&v_sbuffer.opac(sid), so * KernelCut(kernel_cut).inv / c.x);
+-            atomicAddFVec(&v_sbuffer.rgb(sid), sc);
+-            const uint32_t wid = gaussian_ids ? gaussian_ids[sid] : (uint32_t)sid % N;
+-            if constexpr (accum_mode == DensifyAccumMode::Max)
+-                atomicMax(o_accum_weight + wid, sw);
+-            else if constexpr (kAccum)
+-                atomicAdd(o_accum_weight + wid, sw);
+-            if (o_max_weight != nullptr) atomicMax(o_max_weight + wid, top * max_weight_scale);
+         }
+         __syncwarp();
+     }
+-- 
+2.56.1
+

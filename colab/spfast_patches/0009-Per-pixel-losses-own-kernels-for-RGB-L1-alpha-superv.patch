@@ -1,0 +1,234 @@
+From 078dd0812557623acad773c99f57446cd29c0ef7 Mon Sep 17 00:00:00 2001
+From: kennyfs <kennyfs>
+Date: Sun, 27 Dec 2026 14:40:19 +0800
+Subject: [PATCH 09/25] Per-pixel losses: own kernels for RGB L1 + alpha
+ supervision
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_015ExfGHjGhu7wK416K5kQ1u
+---
+ src/kernels/loss/PerPixelLoss.cu | 194 +++++++++++++++++++++++++++++++
+ 1 file changed, 194 insertions(+)
+
+diff --git a/src/kernels/loss/PerPixelLoss.cu b/src/kernels/loss/PerPixelLoss.cu
+index 2a1761e4..19180c36 100644
+--- a/src/kernels/loss/PerPixelLoss.cu
++++ b/src/kernels/loss/PerPixelLoss.cu
+@@ -500,6 +500,177 @@ static inline void _hw_or_zero(const TorchTensorView& tv, int& H, int& W) {
+     H = (int)s[1]; W = (int)s[2];
+ }
+ 
++// The two kernels above with only the terms a plain colour run has: RGB L1 and
++// alpha supervision, no depth, normal or median image and no other weight. The generic ones work all terms out and multiply them by 0,
++// 1400 instructions a pixel each way.
++struct PlainLoss {
++    size_t n;                   // pixels of the whole batch
++    const void *render, *ref;
++    const float* Ts;
++    const uint8_t* mask;        // null: no mask
++    bool segment_and_ignore;
++    float saturation, w_l1, w_alpha;
++};
++
++struct PlainPixel {
++    float3 d;                   // render - reference
++    float l2, A;                // squared error, opacity (clamped)
++    bool open;                  // the opacity was not clamped
++    bool rgb, alpha, solid;     // masks; the reference is the subject here
++};
++
++template<PixelFormat kRender, PixelFormat kRef>
++__device__ __forceinline__ PlainPixel plain_pixel(const PlainLoss& L, size_t i) {
++    PlainPixel p;
++    const float3 a = pixel_load3(L.render, kRender, i), b = pixel_load3(L.ref, kRef, i);
++    const uint8_t m = L.mask ? L.mask[i] : (uint8_t)0;
++    p.rgb = L.mask ? (m & 1) != 0 : true;
++    p.solid = m == 1;
++    p.alpha = L.mask && (!L.segment_and_ignore || m != 0);
++    if (L.saturation > 0.0f && fminf(fminf(a.x, a.y), a.z) > L.saturation &&
++        fminf(fminf(b.x, b.y), b.z) > L.saturation)
++        p.rgb = false;
++    p.d = {a.x - b.x, a.y - b.y, a.z - b.z};
++    p.l2 = (p.d.x * p.d.x + p.d.y * p.d.y + p.d.z * p.d.z) * (1.0f / 3.0f);
++    const float A = 1.0f - L.Ts[i];
++    p.A = fminf(fmaxf(A, 0.0f), 1.0f);
++    p.open = A >= 0.0f && A <= 1.0f;
++    return p;
++}
++
++template<PixelFormat kRender, PixelFormat kRef>
++__global__ void per_pixel_losses_plain_forward_kernel(
++    const PlainLoss L, float* __restrict__ out_loss_map, float* __restrict__ out_losses
++) {
++    constexpr uint kRounds = 8, kSums = 7;
++    constexpr RawLossIndex kAt[kSums] = {
++        RawLossIndex::RgbLoss, RawLossIndex::RgbL2, RawLossIndex::AlphaSup,
++        RawLossIndex::PixelsTotal, RawLossIndex::MaskTotal,
++        RawLossIndex::AlphaOverTotal, RawLossIndex::AlphaUnderTotal};
++    const size_t first = (size_t)blockIdx.x * (blockDim.x * kRounds) + threadIdx.x;
++    float rgb = 0.0f, l2 = 0.0f, alpha = 0.0f;
++    int pixels = 0, masked = 0, over = 0, under = 0;
++    for (uint k = 0; k < kRounds; ++k) {
++        const size_t i = first + (size_t)k * blockDim.x;
++        if (i >= L.n) break;
++        const PlainPixel p = plain_pixel<kRender, kRef>(L, i);
++        float e = p.rgb ? L.w_l1 * ((fabsf(p.d.x) + fabsf(p.d.y) + fabsf(p.d.z)) * (1.0f / 3.0f)) : 0.0f;
++        const float a = p.alpha && !p.solid ? -L.w_alpha * logf(fmaxf(1.0f - p.A, 1e-6f)) : 0.0f;
++        if (out_loss_map != nullptr) out_loss_map[i] = fabsf(e + a);
++        rgb += isfinite(e) ? e : 0.0f;
++        if (p.rgb) l2 += fminf(p.l2, 1.0f);
++        alpha += isfinite(a) ? a : 0.0f;
++        pixels += 1;
++        masked += p.rgb;
++        over += p.alpha && !p.solid;
++        under += p.alpha && p.solid;
++    }
++    __shared__ float sums[8][kSums];
++    const uint lane = threadIdx.x % WARP_SIZE, w = threadIdx.x / WARP_SIZE;
++    float v[kSums] = {rgb, l2, alpha, (float)pixels, (float)masked, (float)over, (float)under};
++    #pragma unroll
++    for (uint j = 0; j < kSums; ++j) {
++        #pragma unroll
++        for (int d = 16; d > 0; d >>= 1) v[j] += __shfl_xor_sync(~0u, v[j], d);
++        if (lane == 0) sums[w][j] = v[j];
++    }
++    __syncthreads();
++    if (threadIdx.x < kSums) {
++        float t = 0.0f;
++        for (uint k = 0; k < blockDim.x / WARP_SIZE; ++k) t += sums[k][threadIdx.x];
++        if (t != 0.0f && isfinite(t)) atomicAdd(out_losses + (uint)kAt[threadIdx.x], t);
++    }
++}
++
++template<PixelFormat kRender, PixelFormat kRef>
++__global__ void per_pixel_losses_plain_backward_kernel(
++    const PlainLoss L, const float* __restrict__ v_losses,
++    float3* __restrict__ v_render_rgb, float* __restrict__ v_render_Ts
++) {
++    constexpr uint kRounds = 8;
++    const size_t first = (size_t)blockIdx.x * (blockDim.x * kRounds) + threadIdx.x;
++    const float g1 = v_losses[(uint)RawLossIndex::RgbLoss] * L.w_l1 * (1.0f / 3.0f);
++    const float g2 = v_losses[(uint)RawLossIndex::RgbL2] * (2.0f / 3.0f);
++    const float ga = v_losses[(uint)RawLossIndex::AlphaSup] * L.w_alpha;
++    for (uint k = 0; k < kRounds; ++k) {
++        const size_t i = first + (size_t)k * blockDim.x;
++        if (i >= L.n) break;
++        const PlainPixel p = plain_pixel<kRender, kRef>(L, i);
++        if (v_render_rgb != nullptr) {
++            const float q = p.l2 <= 1.0f ? g2 : 0.0f;
++            const auto side = [](float x) { return (float)((x > 0.0f) - (x < 0.0f)); };
++            v_render_rgb[i] = p.rgb ? float3{g1 * side(p.d.x) + q * p.d.x,
++                                             g1 * side(p.d.y) + q * p.d.y,
++                                             g1 * side(p.d.z) + q * p.d.z}
++                                    : float3{0.0f, 0.0f, 0.0f};
++        }
++        if (v_render_Ts != nullptr) {
++            // Where max() ties the generated derivative takes half of each side.
++            float dA = 0.0f;
++            if (p.alpha && p.open) {
++                const float rest = 1.0f - p.A;
++                if (!p.solid) dA = rest > 1e-6f ? (p.A > 0.0f ? 1.0f : 0.5f) / rest : 0.0f;
++                else if (p.A == 1.0f) dA = -0.5f;
++            }
++            v_render_Ts[i] = -ga * dA;
++        }
++    }
++}
++
++// SS_PLAIN_LOSS=0 leaves everything to the generic kernels.
++static bool _plain_loss(
++    PlainLoss& L, long B, long pixels_per_image, int W_render, int H_render,
++    const TorchTensorView& render_rgb, const TorchTensorView& ref_rgb,
++    const TorchTensorView& ref_depth, const TorchTensorView& render_normal,
++    const TorchTensorView& depth_normal, const TorchTensorView& ref_normal,
++    const TorchTensorView& render_Ts, const TorchTensorView& median_depth,
++    const TorchTensorView& median_normal, const TorchTensorView& ref_alpha,
++    bool has_mask, bool segment_and_ignore_mask, float saturation_threshold,
++    const FixedArray<float, (uint)LossWeightIndex::length>& weights
++) {
++    static const bool on = [] {
++        const char* v = spirula::env("PLAIN_LOSS");
++        return !v || v[0] != '0';
++    }();
++    if (!on || !_has(render_rgb) || !_has(ref_rgb) || !_has(render_Ts) || _has(ref_depth) ||
++        _has(render_normal) || _has(depth_normal) || _has(ref_normal) || _has(median_depth) ||
++        _has(median_normal) || has_mask != _has(ref_alpha))
++        return false;
++    // The depth, normal and median terms are 0 without their images, checked above.
++    for (LossWeightIndex i : {LossWeightIndex::RgbSupL2, LossWeightIndex::YSupL1,
++                              LossWeightIndex::YSupL2, LossWeightIndex::USupL2,
++                              LossWeightIndex::VSupL2, LossWeightIndex::AlphaSupUnder,
++                              LossWeightIndex::AlphaReg, LossWeightIndex::RgbDistReg,
++                              LossWeightIndex::DepthDistReg, LossWeightIndex::NormalDistReg})
++        if (weights.m_data[(uint)i] != 0.0f) return false;
++    if (has_mask) {
++        int Ha, Wa; _hw_or_zero(ref_alpha, Ha, Wa);
++        if (Ha != H_render || Wa != W_render) return false;
++    }
++    const auto known = [](PixelFormat f) {
++        return f == PixelFormat::F32 || f == PixelFormat::F16 || f == PixelFormat::U8; };
++    if (!known(pixel_format(render_rgb)) || !known(pixel_format(ref_rgb))) return false;
++    L = {(size_t)B * (size_t)pixels_per_image, (const void*)std::get<0>(render_rgb),
++         (const void*)std::get<0>(ref_rgb), _fptr(render_Ts), _u8ptr(ref_alpha),
++         segment_and_ignore_mask, saturation_threshold,
++         weights.m_data[(uint)LossWeightIndex::RgbSupL1],
++         weights.m_data[(uint)LossWeightIndex::AlphaSup]};
++    return true;
++}
++
++// f(render format, reference format) with both as constants.
++template<typename F>
++static void _with_formats(PixelFormat a, PixelFormat b, const F& f) {
++    const auto second = [&](auto ka) {
++        if (b == PixelFormat::F32) f(ka, std::integral_constant<PixelFormat, PixelFormat::F32>{});
++        else if (b == PixelFormat::F16) f(ka, std::integral_constant<PixelFormat, PixelFormat::F16>{});
++        else f(ka, std::integral_constant<PixelFormat, PixelFormat::U8>{});
++    };
++    if (a == PixelFormat::F32) second(std::integral_constant<PixelFormat, PixelFormat::F32>{});
++    else if (a == PixelFormat::F16) second(std::integral_constant<PixelFormat, PixelFormat::F16>{});
++    else second(std::integral_constant<PixelFormat, PixelFormat::U8>{});
++}
++
+ static void _compute_per_pixel_losses_forward(
+     long B, long pixels_per_image,
+     int W_render, int H_render,
+@@ -530,6 +701,15 @@ static void _compute_per_pixel_losses_forward(
+     int Hd, Wd; _hw_or_zero(ref_depth,  Hd, Wd);
+     int Hn, Wn; _hw_or_zero(ref_normal, Hn, Wn);
+     int Ha, Wa; _hw_or_zero(ref_alpha,  Ha, Wa);
++    PlainLoss plain;
++    if (_plain_loss(plain, B, pixels_per_image, W_render, H_render, render_rgb, ref_rgb, ref_depth,
++                    render_normal, depth_normal, ref_normal, render_Ts, median_depth, median_normal,
++                    ref_alpha, has_mask, segment_and_ignore_mask, saturation_threshold, loss_weights)) {
++        _with_formats(pixel_format(render_rgb), pixel_format(ref_rgb), [&](auto a, auto b) {
++            per_pixel_losses_plain_forward_kernel<decltype(a)::value, decltype(b)::value>
++                <<<_LAUNCH_ARGS_1D(_CEIL_DIV(plain.n, 8), 256)>>>(plain, loss_map_ptr, raw_losses_ptr);
++        });
++    } else
+     per_pixel_losses_forward_kernel<<<_LAUNCH_ARGS_2D(pixels_per_image, B, WARP_SIZE*WARP_SIZE, 1)>>>(
+         B, pixels_per_image,
+         W_render, H_render,
+@@ -611,6 +791,20 @@ static void _compute_per_pixel_losses_backward(
+     int Hd, Wd; _hw_or_zero(ref_depth,  Hd, Wd);
+     int Hn, Wn; _hw_or_zero(ref_normal, Hn, Wn);
+     int Ha, Wa; _hw_or_zero(ref_alpha,  Ha, Wa);
++    PlainLoss plain;
++    if (!_has(grads.v_ref_rgb) && !_has(grads.v_render_depth) && !_has(grads.v_ref_depth) &&
++        !_has(grads.v_render_normal) && !_has(grads.v_depth_normal) && !_has(grads.v_ref_normal) &&
++        !_has(grads.v_rgb_dist) && !_has(grads.v_depth_dist) && !_has(grads.v_normal_dist) &&
++        !_has(grads.v_median_depth) && !_has(grads.v_median_normal) &&
++        _plain_loss(plain, B, pixels_per_image, W_render, H_render, render_rgb, ref_rgb, ref_depth,
++                    render_normal, depth_normal, ref_normal, render_Ts, median_depth, median_normal,
++                    ref_alpha, has_mask, segment_and_ignore_mask, saturation_threshold, loss_weights)) {
++        _with_formats(pixel_format(render_rgb), pixel_format(ref_rgb), [&](auto a, auto b) {
++            per_pixel_losses_plain_backward_kernel<decltype(a)::value, decltype(b)::value>
++                <<<_LAUNCH_ARGS_1D(_CEIL_DIV(plain.n, 8), 256)>>>(
++                    plain, v_raw_losses, _f3ptr(grads.v_render_rgb), _fptr(grads.v_render_Ts));
++        });
++    } else
+     per_pixel_losses_backward_kernel<<<_LAUNCH_ARGS_2D(pixels_per_image, B, 256, 1)>>>(
+         B, pixels_per_image,
+         W_render, H_render,
+-- 
+2.56.1
+

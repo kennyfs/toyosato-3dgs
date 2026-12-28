@@ -1,0 +1,446 @@
+From 03a638dc20158da6e778dd49a4ee1825ed848f0b Mon Sep 17 00:00:00 2001
+From: kennyfs <kennyfs>
+Date: Sun, 27 Dec 2026 14:01:25 +0800
+Subject: [PATCH 06/25] PPISP grid forward as strips; ground-truth warp reads
+ rows of taps as words; SSIM channels side by side; appearance sums meet once
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_015ExfGHjGhu7wK416K5kQ1u
+---
+ .../bilagrid/BilagridPpispStripBwd_kernel.cuh | 167 +++++++++++++-----
+ .../bilagrid/BilagridPpispUniformSample.cu    |  23 ++-
+ src/kernels/loss/FusedSSIM.cu                 |   2 +-
+ src/kernels/loss/FusedSSIMStrip.cuh           |   7 +-
+ src/kernels/pixelwise/AppearanceChain.cu      |  26 +--
+ src/kernels/pixelwise/CalibWarp.cu            |  73 +++++++-
+ 6 files changed, 228 insertions(+), 70 deletions(-)
+
+diff --git a/src/kernels/bilagrid/BilagridPpispStripBwd_kernel.cuh b/src/kernels/bilagrid/BilagridPpispStripBwd_kernel.cuh
+index 01d6bf1b..c41b4f51 100644
+--- a/src/kernels/bilagrid/BilagridPpispStripBwd_kernel.cuh
++++ b/src/kernels/bilagrid/BilagridPpispStripBwd_kernel.cuh
+@@ -1,7 +1,8 @@
+ #pragma once
+ 
+-// PPISP bilagrid backward as strips: one warp takes 32 image columns and walks
+-// down the rows of one grid cell, both gradients in one pass. A column keeps
++// PPISP bilagrid as strips: one warp takes 32 image columns and walks down the
++// rows of one grid cell. The grid's values are blended along y once a row, for
++// all the columns. The backward does both gradients in one pass. A column keeps
+ // its x weights, so each lane sums its pixels per (level, cell row) into its
+ // own slots of shared memory and only the end of the segment folds the lanes
+ // into the grid. Every pixel is evaluated once; the gather kernel visits it
+@@ -19,38 +20,130 @@ __device__ __forceinline__ int psb_first_row(int c, int H, int h) {
+     return (int)(((int64_t)c * (h - 1) + H - 2) / (H - 1));
+ }
+ 
+-// blockIdx: strip, cell row * nseg + segment, image.
++// What both passes know of their place. blockIdx: strip, cell row * nseg +
++// segment, image.
++struct PsbPlace {
++    int lane, ni, cy, row0, row1, wi, bx, xo;
++    float fx;
++    bool in;
++    __device__ __forceinline__ PsbPlace(int H, int W, int h, int w, int nseg) {
++        lane = threadIdx.x;
++        ni = blockIdx.z;
++        cy = blockIdx.y / nseg;
++        const int seg = blockIdx.y % nseg, first = psb_first_row(cy, H, h);
++        const int span = (cy == H - 2 ? h : psb_first_row(cy + 1, H, h)) - first;
++        row0 = first + span * seg / nseg;
++        row1 = first + span * (seg + 1) / nseg;
++        wi = blockIdx.x * 32 + lane;
++        const float x = (float)wi / (float)(w - 1) * (float)(W - 1);
++        bx = min((int)((float)(blockIdx.x * 32) / (float)(w - 1) * (float)(W - 1)), W - 2);
++        xo = min(max(min((int)x, W - 2) - bx, 0), 1);
++        fx = x - (float)(bx + xo);
++        in = wi < w;
++    }
++};
++
++// [cell row][level][cell column][9 channels, padded for 128-bit loads]
++typedef float PsbTable[2][PSB_L][PSB_X][12];
++
++__device__ __forceinline__ void psb_load(PsbTable& tab, BilagridReader grid, const PsbPlace& at,
++                                         int L, int H, int W, const int* grid_indices) {
++    const int64_t base = (int64_t)(grid_indices ? grid_indices[at.ni] : at.ni) * L * H * W * 9;
++    for (int i = at.lane; i < L * 2 * PSB_X; i += 32) {
++        const int c = i % PSB_X, r = i / PSB_X % 2, l = i / (2 * PSB_X);
++        const int64_t o = base + ((int64_t)(l * H + at.cy + r) * W + min(at.bx + c, W - 1)) * 9;
++        #pragma unroll
++        for (int k = 0; k < 9; ++k) tab[r][l][c][k] = grid[o + k];
++    }
++}
++
++// The grid at image row hi: [level][cell column][12].
++__device__ __forceinline__ void psb_row(float4* __restrict__ row, const PsbTable& tab,
++                                        const PsbPlace& at, int hi, int L, int H, int h) {
++    const float fy = (float)hi / (float)(h - 1) * (float)(H - 1) - (float)at.cy;
++    const float4* t0 = (const float4*)&tab[0][0][0][0];
++    const float4* t1 = (const float4*)&tab[1][0][0][0];
++    __syncwarp();
++    for (int i = at.lane; i < L * PSB_X * 3; i += 32) {
++        const float4 a = t0[i], b = t1[i];
++        row[i] = {a.x + (b.x - a.x) * fy, a.y + (b.y - a.y) * fy,
++                  a.z + (b.z - a.z) * fy, a.w + (b.w - a.w) * fy};
++    }
++    __syncwarp();
++}
++
++// The 9 parameters of this column at two neighbouring levels.
++__device__ __forceinline__ void psb_levels(const float4* __restrict__ row, const PsbPlace& at,
++                                           int z0, float lo[9], float up[9]) {
++    #pragma unroll
++    for (int e = 0; e < 2; ++e) {
++        float* out = e ? up : lo;
++        const float4* t = row + ((z0 + e) * PSB_X + at.xo) * 3;
++        const float4 a0 = t[0], a1 = t[1], b0 = t[3], b1 = t[4];
++        const float a2 = t[2].x, b2 = t[5].x;
++        out[0] = a0.x + (b0.x - a0.x) * at.fx;
++        out[1] = a0.y + (b0.y - a0.y) * at.fx;
++        out[2] = a0.z + (b0.z - a0.z) * at.fx;
++        out[3] = a0.w + (b0.w - a0.w) * at.fx;
++        out[4] = a1.x + (b1.x - a1.x) * at.fx;
++        out[5] = a1.y + (b1.y - a1.y) * at.fx;
++        out[6] = a1.z + (b1.z - a1.z) * at.fx;
++        out[7] = a1.w + (b1.w - a1.w) * at.fx;
++        out[8] = a2 + (b2 - a2) * at.fx;
++    }
++}
++
++template<int kF>
++__global__ void __launch_bounds__(32) bilagrid_ppisp_strip_forward_kernel(
++    BilagridReader grid, PixelPtr rgb, const PixelOut out,
++    int L, int H, int W, int h, int w, int nseg, const int* __restrict__ grid_indices
++) {
++    if constexpr (kF >= 0) rgb.f = (PixelFormat)kF;
++    __shared__ __align__(16) PsbTable tab;
++    __shared__ __align__(16) float4 row[PSB_L * PSB_X * 3];
++    const PsbPlace at(H, W, h, w, nseg);
++    psb_load(tab, grid, at, L, H, W, grid_indices);
++    for (int hi = at.row0; hi < at.row1; ++hi) {
++        psb_row(row, tab, at, hi, L, H, h);
++        if (!at.in) continue;
++        const int64_t o = (((int64_t)at.ni * h + hi) * w + at.wi) * 3;
++        const float3 s = {rgb[o], rgb[o + 1], rgb[o + 2]};
++        const float z = fminf(fmaxf(kC2G_r * s.x + kC2G_g * s.y + kC2G_b * s.z, 0.0f), 1.0f) *
++                        (float)(L - 1);
++        const int z0 = min((int)z, L - 2);
++        const float fz = z - (float)z0;
++        float lo[9], up[9];
++        psb_levels(row, at, z0, lo, up);
++        #pragma unroll
++        for (int k = 0; k < 9; ++k) lo[k] += (up[k] - lo[k]) * fz;
++        const ColorPPISPParams cp = {{lo[1], lo[2]}, {lo[3], lo[4]}, {lo[5], lo[6]}, {lo[7], lo[8]}};
++        float3 c;
++        apply_exposure(s, lo[0], c);
++        apply_color_correction_ppisp(c, &cp, c);
++        out[o] = isfinite(c.x) ? c.x : 0.5f;
++        out[o + 1] = isfinite(c.y) ? c.y : 0.5f;
++        out[o + 2] = isfinite(c.z) ? c.z : 0.5f;
++    }
++}
++
++// Blocks as in the forward.
+ template<int kF>
+ __global__ void __launch_bounds__(32) bilagrid_ppisp_strip_backward_kernel(
+     BilagridReader grid, PixelPtr rgb,
+     const float* v_out, float* __restrict__ v_grid, float* v_rgb,
+     int L, int H, int W, int h, int w, int nseg, const int* __restrict__ grid_indices
+ ) {
+-    rgb.f = (PixelFormat)kF;
+-    // [level][cell row][cell column][9 channels, padded for 128-bit loads]
+-    __shared__ __align__(16) float tab[PSB_L][2][PSB_X][12];
++    if constexpr (kF >= 0) rgb.f = (PixelFormat)kF;
++    __shared__ __align__(16) PsbTable tab;
++    __shared__ __align__(16) float4 row[PSB_L * PSB_X * 3];
+     __shared__ __align__(16) float4 acc4[PSB_L][2][2][32];
+     __shared__ float acc1[PSB_L][2][32];
+     __shared__ float wx[PSB_X][32];
+-    const int lane = threadIdx.x, ni = blockIdx.z;
+-    const int cy = blockIdx.y / nseg, seg = blockIdx.y % nseg;
+-    const int first = psb_first_row(cy, H, h);
+-    const int span = (cy == H - 2 ? h : psb_first_row(cy + 1, H, h)) - first;
+-    const int row0 = first + span * seg / nseg, row1 = first + span * (seg + 1) / nseg;
+-    const int wi = blockIdx.x * 32 + lane;
+-    const float x = (float)wi / (float)(w - 1) * (float)(W - 1);
+-    const int bx = min((int)((float)(blockIdx.x * 32) / (float)(w - 1) * (float)(W - 1)), W - 2);
+-    const int xo = min(max(min((int)x, W - 2) - bx, 0), 1);
+-    const float fx = x - (float)(bx + xo);
+-    const bool in = wi < w;
+-
+-    const int64_t base = (int64_t)(grid_indices ? grid_indices[ni] : ni) * L * H * W * 9;
+-    for (int i = lane; i < L * 2 * PSB_X; i += 32) {
+-        const int c = i % PSB_X, r = i / PSB_X % 2, l = i / (2 * PSB_X);
+-        const int64_t o = base + ((int64_t)(l * H + cy + r) * W + min(bx + c, W - 1)) * 9;
+-        #pragma unroll
+-        for (int k = 0; k < 9; ++k) tab[l][r][c][k] = grid[o + k];
+-    }
++    const PsbPlace at(H, W, h, w, nseg);
++    const int lane = at.lane, ni = at.ni, cy = at.cy, wi = at.wi, bx = at.bx, xo = at.xo;
++    const float fx = at.fx;
++    const bool in = at.in;
++    psb_load(tab, grid, at, L, H, W, grid_indices);
+     for (int l = 0; l < L; ++l)
+         #pragma unroll
+         for (int r = 0; r < 2; ++r) {
+@@ -62,7 +155,9 @@ __global__ void __launch_bounds__(32) bilagrid_ppisp_strip_backward_kernel(
+         wx[c][lane] = !in ? 0.0f : c == xo ? 1.0f - fx : c == xo + 1 ? fx : 0.0f;
+     __syncthreads();
+ 
+-    if (in) for (int hi = row0; hi < row1; ++hi) {
++    for (int hi = at.row0; hi < at.row1; ++hi) {
++        psb_row(row, tab, at, hi, L, H, h);
++        if (!in) continue;
+         const int64_t o = (((int64_t)ni * h + hi) * w + wi) * 3;
+         const float3 g_out = {v_out[o], v_out[o + 1], v_out[o + 2]};
+         if (g_out.x == 0.0f && g_out.y == 0.0f && g_out.z == 0.0f) {
+@@ -78,25 +173,7 @@ __global__ void __launch_bounds__(32) bilagrid_ppisp_strip_backward_kernel(
+ 
+         // The 9 parameters at this pixel, and their slope along the levels.
+         float lo[9], up[9];
+-        #pragma unroll
+-        for (int e = 0; e < 2; ++e) {
+-            float* out = e ? up : lo;
+-            float q[4][9];
+-            #pragma unroll
+-            for (int j = 0; j < 4; ++j) {
+-                const float* t = tab[z0 + e][j >> 1][xo + (j & 1)];
+-                const float4 a = *(const float4*)t, b = *(const float4*)(t + 4);
+-                q[j][0] = a.x; q[j][1] = a.y; q[j][2] = a.z; q[j][3] = a.w;
+-                q[j][4] = b.x; q[j][5] = b.y; q[j][6] = b.z; q[j][7] = b.w;
+-                q[j][8] = t[8];
+-            }
+-            #pragma unroll
+-            for (int k = 0; k < 9; ++k) {
+-                const float u = q[0][k] + (q[1][k] - q[0][k]) * fx;
+-                const float v = q[2][k] + (q[3][k] - q[2][k]) * fx;
+-                out[k] = u + (v - u) * fy;
+-            }
+-        }
++        psb_levels(row, at, z0, lo, up);
+         float p[9];
+         #pragma unroll
+         for (int k = 0; k < 9; ++k) p[k] = lo[k] + (up[k] - lo[k]) * fz;
+diff --git a/src/kernels/bilagrid/BilagridPpispUniformSample.cu b/src/kernels/bilagrid/BilagridPpispUniformSample.cu
+index cd3524fe..b2591576 100644
+--- a/src/kernels/bilagrid/BilagridPpispUniformSample.cu
++++ b/src/kernels/bilagrid/BilagridPpispUniformSample.cu
+@@ -10,6 +10,12 @@
+ #include "kernels/bilagrid/BilagridPpispUniformSampleBwdV1_kernel.cuh"
+ 
+ 
++// SS_BILAGRID_STRIP=0: the pixel and gather kernels; =ROWS: a strip segment's height.
++static int _bilagrid_strip_rows() {
++    const char* v = spirula::env("BILAGRID_STRIP");
++    return v ? std::atoi(v) : 48;
++}
++
+ void bilagrid_ppisp_uniform_sample_forward(
+     BilagridReader bilagrid,
+     PixelPtr rgb,
+@@ -19,6 +25,17 @@ void bilagrid_ppisp_uniform_sample_forward(
+     cudaStream_t stream,
+     const int* grid_indices
+ ) {
++    static const int strip = _bilagrid_strip_rows();
++    if (strip > 0 && bilagrid_ppisp_strip_ok(L, H, W, h, w)) {
++        const int nseg = max(1, ((h - 1) / (H - 1) + strip / 2) / strip);
++        const dim3 blocks((w + 31) / 32, (H - 1) * nseg, N);
++        bilagrid_with_format(rgb.f, [&](auto fmt) {
++            bilagrid_ppisp_strip_forward_kernel<decltype(fmt)::value><<<blocks, 32, 0, stream>>>(
++                bilagrid, rgb, output, L, H, W, h, w, nseg, grid_indices);
++        });
++        CHECK_DEVICE_ERROR(cudaGetLastError());
++        return;
++    }
+     int total = N * h * w;
+     int threads = 256;
+     int blocks = (total + threads - 1) / threads;
+@@ -65,11 +82,7 @@ void bilagrid_ppisp_uniform_sample_backward_v1(
+     cudaStream_t stream,
+     const int* grid_indices
+ ) {
+-    // SS_BILAGRID_STRIP=0: the gather kernels; =ROWS: a strip segment's height.
+-    static const int strip = [] {
+-        const char* v = spirula::env("BILAGRID_STRIP");
+-        return v ? std::atoi(v) : 48;
+-    }();
++    static const int strip = _bilagrid_strip_rows();
+     if (strip > 0 && v_rgb != nullptr && bilagrid_ppisp_strip_ok(L, H, W, h, w)) {
+         const int nseg = max(1, ((h - 1) / (H - 1) + strip / 2) / strip);
+         const dim3 blocks((w + 31) / 32, (H - 1) * nseg, N);
+diff --git a/src/kernels/loss/FusedSSIM.cu b/src/kernels/loss/FusedSSIM.cu
+index 3b6f8048..a7432a1d 100644
+--- a/src/kernels/loss/FusedSSIM.cu
++++ b/src/kernels/loss/FusedSSIM.cu
+@@ -2268,7 +2268,7 @@ static void _launch_ssim_bt(
+     }();
+     if (strip > 0 && sat <= 0.0f) {
+         const int seg = strip;
+-        const dim3 gs((W + SB_T - 1) / SB_T, (H + seg - 1) / seg, 3 * B);
++        const dim3 gs(3 * ((W + SB_T - 1) / SB_T), (H + seg - 1) / seg, B);
+         const dim3 gb((W + SBL_S - 1) / SBL_S, (H + seg - 1) / seg, B);
+         auto with_r = [&](auto&& go) {
+             if (t.r <= 3) go(std::integral_constant<int, 3>{});
+diff --git a/src/kernels/loss/FusedSSIMStrip.cuh b/src/kernels/loss/FusedSSIMStrip.cuh
+index 3829ec97..423584b1 100644
+--- a/src/kernels/loss/FusedSSIMStrip.cuh
++++ b/src/kernels/loss/FusedSSIMStrip.cuh
+@@ -52,7 +52,8 @@ struct BlurTaps {
+ #define SB_T (SB_S - 2 * HALO)
+ #define SB_L (SB_S + 2 * HALO)
+ 
+-// blockIdx: strip, segment of `seg` rows, 3 * b + channel.
++// blockIdx: 3 * strip + channel, segment of `seg` rows, image. The channels of
++// a strip run side by side, so that the interleaved pixels leave DRAM once.
+ template<int kF1, int kF2>
+ __global__ void __launch_bounds__(SB_S) _ssim_bt_strip_kernel(
+     int B, int H, int W, int seg,
+@@ -69,8 +70,8 @@ __global__ void __launch_bounds__(SB_S) _ssim_bt_strip_kernel(
+     __shared__ uint8_t rm[SB_L];
+     __shared__ float ra[6][SB_S];
+     const int t = threadIdx.x;
+-    const int b = blockIdx.z / 3, ci = blockIdx.z % 3;
+-    const int sx0 = blockIdx.x * SB_T, sy0 = blockIdx.y * seg;
++    const int b = blockIdx.z, ci = blockIdx.x % 3;
++    const int sx0 = blockIdx.x / 3 * SB_T, sy0 = blockIdx.y * seg;
+     const int rows = min(seg, H - sy0);
+     const int cx = sx0 + t - HALO;                    // this thread's window column
+     const bool cx_in = (unsigned)cx < (unsigned)W;
+diff --git a/src/kernels/pixelwise/AppearanceChain.cu b/src/kernels/pixelwise/AppearanceChain.cu
+index 0a6324db..adf726b8 100644
+--- a/src/kernels/pixelwise/AppearanceChain.cu
++++ b/src/kernels/pixelwise/AppearanceChain.cu
+@@ -243,23 +243,25 @@ __global__ void appearance_chain_backward_kernel(
+     }
+ 
+     if constexpr (PL >= 0) {
+-        __shared__ float partial[kAppBwdBlock / WARP_SIZE];
++        // The block meets once for all the parameters.
++        __shared__ float partial[P][WARP_SIZE];
+         auto block = cg::this_thread_block();
+         cg::thread_block_tile<WARP_SIZE> warp = cg::tiled_partition<WARP_SIZE>(block);
+         const unsigned lane = threadIdx.x % WARP_SIZE, wid = threadIdx.x / WARP_SIZE;
+         #pragma unroll
+         for (int i = 0; i < P; i++) {
+-            float g = isfinite(v_params[i]) ? v_params[i] : 0.0f;
+-            g = cg::reduce(warp, g, cg::plus<float>());
+-            if (lane == 0) partial[wid] = g;
+-            __syncthreads();
+-            if (wid == 0) {
+-                g = lane < kAppBwdBlock / WARP_SIZE ? partial[lane] : 0.0f;
+-                g = cg::reduce(warp, g, cg::plus<float>());
+-                if (lane == 0 && g != 0.0f)
+-                    atomicAdd(&p.v_ppisp_params[slot * P + i], g);
+-            }
+-            __syncthreads();
++            const float g = cg::reduce(warp, isfinite(v_params[i]) ? v_params[i] : 0.0f,
++                                       cg::plus<float>());
++            if (lane == 0) partial[i][wid] = g;
++        }
++        __syncthreads();
++        if (wid != 0) return;
++        for (int i = 0; i < P; i++) {
++            const float g = cg::reduce(
++                warp, lane < kAppBwdBlock / WARP_SIZE ? partial[i][lane] : 0.0f,
++                cg::plus<float>());
++            if (lane == 0 && g != 0.0f)
++                atomicAdd(&p.v_ppisp_params[slot * P + i], g);
+         }
+     }
+ }
+diff --git a/src/kernels/pixelwise/CalibWarp.cu b/src/kernels/pixelwise/CalibWarp.cu
+index c9b74458..d02c9422 100644
+--- a/src/kernels/pixelwise/CalibWarp.cu
++++ b/src/kernels/pixelwise/CalibWarp.cu
+@@ -151,6 +151,68 @@ __device__ __forceinline__ float3 cw_sample_cubic_masked(
+                         : make_float3(0.0f, 0.0f, 0.0f);
+ }
+ 
++// 4 bytes from any address, through aligned words. Reads the word after p's
++// even when p is aligned, so p must be 8 bytes from the end of its buffer.
++__device__ __forceinline__ uint32_t cw_word(const uint32_t* a, int i, uint32_t shift) {
++    return __funnelshift_r(a[i], a[i + 1], shift);
++}
++
++// cw_sample_cubic_masked for nearly every pixel: a uint8 image, a mask of its
++// size, all 16 taps inside and unmasked. A row's 4 taps are 12 bytes in a run
++// and its 4 mask values one word. False: not such a pixel.
++__device__ __forceinline__ bool cw_sample_cubic_u8(
++    const uint8_t* img, size_t base, int W, int H, const uint8_t* mask, int b,
++    float x, float y, float3& out
++) {
++    const float xf = floorf(x), yf = floorf(y);
++    const int x0 = (int)xf - 1, y0 = (int)yf - 1;
++    if (x0 < 0 || x0 + 3 >= W || y0 < 0 || y0 + 4 >= H) return false;
++    const size_t first = base + (size_t)y0 * W + x0;
++    if (mask) {
++        const uint8_t* m = mask + first;
++        uint32_t all = 0x01010101u;
++        #pragma unroll
++        for (int j = 0; j < 4; ++j) {
++            const uintptr_t q = (uintptr_t)(m + (size_t)j * W);
++            all &= cw_word((const uint32_t*)(q & ~(uintptr_t)3), 0, (uint32_t)(q & 3) * 8);
++        }
++        if (all != 0x01010101u) return false;
++    }
++    const float fx = x - xf, fy = y - yf;
++    float wx[4], wy[4];
++    cw_catmull_rom(fx, wx);
++    cw_catmull_rom(fy, wy);
++    float acc[3] = {0.0f, 0.0f, 0.0f}, lo[3], hi[3];
++    #pragma unroll
++    for (int j = 0; j < 4; ++j) {
++        const uintptr_t q = (uintptr_t)(img + 3 * (first + (size_t)j * W));
++        const uint32_t* a = (const uint32_t*)(q & ~(uintptr_t)3);
++        const uint32_t s = (uint32_t)(q & 3) * 8;
++        const uint32_t w[3] = {cw_word(a, 0, s), cw_word(a, 1, s), cw_word(a, 2, s)};
++        #pragma unroll
++        for (int c = 0; c < 3; ++c) {
++            float t[4];
++            #pragma unroll
++            for (int i = 0; i < 4; ++i) {
++                const int k = 3 * i + c;
++                t[i] = (float)(uint8_t)(w[k >> 2] >> (8 * (k & 3)));
++            }
++            acc[c] += wy[j] * (wx[0] * t[0] + wx[1] * t[1] + wx[2] * t[2] + wx[3] * t[3]);
++            if (j == 1) {
++                lo[c] = fminf(t[1], t[2]);
++                hi[c] = fmaxf(t[1], t[2]);
++            } else if (j == 2) {
++                lo[c] = fminf(lo[c], fminf(t[1], t[2]));
++                hi[c] = fmaxf(hi[c], fmaxf(t[1], t[2]));
++            }
++        }
++    }
++    constexpr float k = 1.0f / 255.0f;
++    out = make_float3(fminf(fmaxf(acc[0], lo[0]), hi[0]) * k, fminf(fmaxf(acc[1], lo[1]), hi[1]) * k,
++                      fminf(fmaxf(acc[2], lo[2]), hi[2]) * k);
++    return true;
++}
++
+ __device__ __forceinline__ float cw_dot(float3 a, float3 b) {
+     return a.x * b.x + a.y * b.y + a.z * b.z;
+ }
+@@ -188,10 +250,13 @@ __global__ void calib_warp_gt_fwd_kernel(
+     const float sx = (float)x + fl.x, sy = (float)y + fl.y;
+     float3 v;
+     if (sx >= 0.0f && sx <= (float)(W - 1) && sy >= 0.0f && sy <= (float)(H - 1)) {
+-        bool any_valid = true;
+-        v = cw_sample_cubic_masked(gt, gt_fmt, base, W, H, mask, Hm, Wm, b, sx, sy, any_valid);
+-        if (!any_valid)
+-            v = pixel_load3(render, render_fmt, base + pix);
++        if (!(gt_fmt == PixelFormat::U8 && (mask == nullptr || (Hm == H && Wm == W)) &&
++              cw_sample_cubic_u8((const uint8_t*)gt, base, W, H, mask, b, sx, sy, v))) {
++            bool any_valid = true;
++            v = cw_sample_cubic_masked(gt, gt_fmt, base, W, H, mask, Hm, Wm, b, sx, sy, any_valid);
++            if (!any_valid)
++                v = pixel_load3(render, render_fmt, base + pix);
++        }
+     } else {
+         v = pixel_load3(render, render_fmt, base + pix);
+     }
+-- 
+2.56.1
+

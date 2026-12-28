@@ -1,0 +1,151 @@
+From a23e5bf6a510df991e92623743f79c969941f30b Mon Sep 17 00:00:00 2001
+From: kennyfs <kennyfs>
+Date: Sun, 27 Dec 2026 16:58:52 +0800
+Subject: [PATCH 17/25] Blur-tolerant SSIM: the strip kernels with a saturation
+ threshold too
+
+The threshold becomes part of the mask in one pass (_ssim_keep_kernel), so runs
+with --loss-saturation-threshold use the strips instead of the tile kernels.
+L4, 1.92M splats, 34 pictures a step, ms a picture: SSIM 7.4 -> 2.8, whole step
+21.1 -> 16.7. image_loss_bench has modes with a mask and a threshold.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_015ExfGHjGhu7wK416K5kQ1u
+---
+ src/backend/tests/image_loss_bench.cpp | 17 +++++--
+ src/kernels/loss/FusedSSIM.cu          | 62 +++++++++++++++++++++++---
+ 2 files changed, 71 insertions(+), 8 deletions(-)
+
+diff --git a/src/backend/tests/image_loss_bench.cpp b/src/backend/tests/image_loss_bench.cpp
+index 7579536a..2d40f655 100644
+--- a/src/backend/tests/image_loss_bench.cpp
++++ b/src/backend/tests/image_loss_bench.cpp
+@@ -82,6 +82,17 @@ int main(int argc, char** argv) {
+         for (auto& x : bytes) x = (uint8_t)(rng() & 255u);
+         bv = {(uint64_t)upload(bytes), 1u, {1, h, w, 3}};
+     }
++    // "mask": blocks left out and a noisy corner; "sat": the clip test, which
++    // an eighth of the pixels meet in both images.
++    const bool masked = name.find("mask") != std::string::npos;
++    const float sat = name.find("sat") != std::string::npos ? 0.5f : 0.f;
++    std::vector<uint8_t> keep(pixels, 1);
++    for (int y = 0; y < h; ++y)
++        for (int x = 0; x < w; ++x)
++            if ((x / 97 + y / 61) % 5 == 0 || (x < w / 4 && y < h / 4 && (rng() & 3u) == 0))
++                keep[size_t(y) * w + x] = 0;
++    const TorchTensorView mv = masked
++        ? TorchTensorView{(uint64_t)upload(keep), 1u, {1, h, w, 1}} : TorchTensorView{};
+     const std::string type = chain || ppisp ? name.substr(name.find(':') + 1) : "no_crf_no_vig";
+     const bool pp_on = (chain || ppisp) && type != "off";
+     const auto spec = ppisp_param_spec(pp_on ? type : "no_crf_no_vig");
+@@ -134,10 +145,10 @@ int main(int argc, char** argv) {
+             backend::memset_async(map, 0, pixels * sizeof(float));
+             compute_multi_scale_per_pixel_losses(1,
+                 av, bv, {}, {}, {}, {}, {},
+-                view(transmittance, h, w, 1), {}, {}, {}, {}, {}, {},
+-                false, weights, 0.2f,
++                view(transmittance, h, w, 1), {}, {}, {}, {}, {}, mv,
++                masked, weights, 0.2f,
+                 (int)(bt ? PerceptualLoss::SsimBlurTolerant : PerceptualLoss::Ssim),
+-                0.f, view(losses, 1, 1, (int)LossIndex::length), needs, 1, {},
++                sat, view(losses, 1, 1, (int)LossIndex::length), needs, 1, {},
+                 view(map, h, w, 1), (int)DensifyLossMapMode::SsimContrastStruct,
+                 0.9f, 0.f, grads, false);
+         }
+diff --git a/src/kernels/loss/FusedSSIM.cu b/src/kernels/loss/FusedSSIM.cu
+index a7432a1d..2b87dd04 100644
+--- a/src/kernels/loss/FusedSSIM.cu
++++ b/src/kernels/loss/FusedSSIM.cu
+@@ -228,6 +228,22 @@ __global__ void _ssim_mask_coverage_kernel(
+     out[((size_t)b * H + y) * W + x] = acc;
+ }
+ 
++// get_pix_mask for the whole batch, one byte a pixel: the stages after it then
++// need no image and no threshold to know which pixels count.
++template<int kF1, int kF2>
++__global__ void _ssim_keep_kernel(
++    int B, int H, int W, SsimImg img1, SsimImg img2, float sat,
++    const uint8_t* __restrict__ masks, int B_mask, int H_mask, int W_mask,
++    uint8_t* __restrict__ keep  // [B, H, W]
++) {
++    img1.f = (PixelFormat)kF1;
++    img2.f = (PixelFormat)kF2;
++    const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
++    if (i >= (size_t)B * H * W) return;
++    const int x = (int)(i % W), y = (int)(i / W % H), b = (int)(i / W / H);
++    keep[i] = get_pix_mask(img1, img2, sat, masks, b, y, x, B_mask, H_mask, W_mask, H, W);
++}
++
+ // Returns null when nothing is masked out -- the caller then skips the divide
+ // and reproduces the unmasked result bit for bit.
+ static float* _ssim_mask_coverage(
+@@ -2228,6 +2244,28 @@ void fused_ssim_backward(
+     }
+ }
+ 
++// SS_SSIM_STRIP=0: the tile kernels; =ROWS: the strip segments' height.
++static int _ssim_strip_rows() {
++    static const int rows = [] {
++        const char* v = spirula::env("SSIM_STRIP");
++        return v ? std::atoi(v) : 120;
++    }();
++    return rows;
++}
++
++// go(format of image 1, of image 2), both as constants.
++template<typename F>
++static void _with_ssim_formats(PixelFormat f1, PixelFormat f2, F&& go) {
++    const auto second = [&](auto k1) {
++        if (f2 == PixelFormat::U8) go(k1, std::integral_constant<int, (int)PixelFormat::U8>{});
++        else if (f2 == PixelFormat::F16) go(k1, std::integral_constant<int, (int)PixelFormat::F16>{});
++        else go(k1, std::integral_constant<int, (int)PixelFormat::F32>{});
++    };
++    if (f1 == PixelFormat::U8) second(std::integral_constant<int, (int)PixelFormat::U8>{});
++    else if (f1 == PixelFormat::F16) second(std::integral_constant<int, (int)PixelFormat::F16>{});
++    else second(std::integral_constant<int, (int)PixelFormat::F32>{});
++}
++
+ static void _launch_ssim_bt(
+     int B, int H, int W, SsimImg img1, SsimImg img2, const uint8_t* masks,
+     int B_mask, int H_mask, int W_mask, float sat, const float* mask_w,
+@@ -2261,11 +2299,7 @@ static void _launch_ssim_bt(
+             else go(f1, std::integral_constant<int, (int)PixelFormat::F32>{});
+         });
+     };
+-    // SS_SSIM_STRIP=0: the tile kernels; =ROWS: the strip segments' height.
+-    static const int strip = [] {
+-        const char* v = spirula::env("SSIM_STRIP");
+-        return v ? std::atoi(v) : 120;
+-    }();
++    const int strip = _ssim_strip_rows();
+     if (strip > 0 && sat <= 0.0f) {
+         const int seg = strip;
+         const dim3 gs(3 * ((W + SB_T - 1) / SB_T), (H + seg - 1) / seg, B);
+@@ -2356,6 +2390,24 @@ static inline void _launch_fused_ssim_inplace(
+ 
+     const SsimImg p_img1{(const void*)std::get<0>(img1), pixel_format(img1)};
+     const SsimImg p_img2{(const void*)std::get<0>(img2), pixel_format(img2)};
++    if (saturation_threshold > 0.0f && blur_tolerance > 0.0f && _ssim_strip_rows() > 0) {
++        // The strip kernels only know a mask, so the threshold becomes part of it.
++        // Scratch of this call; the slot's own user, S-CIELAB, has it per call too.
++        const size_t n = (size_t)B * H * W;
++        uint8_t* keep = (uint8_t*)DevicePool::global().acquire_reused<float>(
++            PoolSlot::ScielabMaskWeight, (n + 3) / 4);
++        _with_ssim_formats(p_img1.f, p_img2.f, [&](auto f1, auto f2) {
++            _ssim_keep_kernel<decltype(f1)::value, decltype(f2)::value>
++                <<<(n + 255) / 256, 256>>>(B, H, W, p_img1, p_img2, saturation_threshold,
++                                           mask_ptr, B_mask, H_mask, W_mask, keep);
++        });
++        CHECK_DEVICE_ERROR(cudaGetLastError());
++        mask_ptr = keep;
++        B_mask = B;
++        H_mask = H;
++        W_mask = W;
++        saturation_threshold = -1.0f;
++    }
+     const float* mask_w =
+         _ssim_mask_coverage(B, H, W, p_img1, p_img2, saturation_threshold,
+                             mask_ptr, B_mask, H_mask, W_mask);
+-- 
+2.56.1
+

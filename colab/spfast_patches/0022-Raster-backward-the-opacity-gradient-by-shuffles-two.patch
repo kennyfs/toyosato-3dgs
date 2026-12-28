@@ -1,0 +1,135 @@
+From a14b1436695bd0756d605b7d86aa8127d33e2f95 Mon Sep 17 00:00:00 2001
+From: kennyfs <kennyfs>
+Date: Sun, 27 Dec 2026 18:15:52 +0800
+Subject: [PATCH 22/25] Raster backward: the opacity gradient by shuffles, two
+ words less a splat
+
+Eight lanes swap halves and add three times, which leaves lane s with splat
+s's sum: seven shuffles for what were sixteen numbers through shared memory.
+The cut comes from the opacity instead of a load of its own.
+5.63 -> 5.02 ms a picture at 3M splats.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_015ExfGHjGhu7wK416K5kQ1u
+---
+ .../raster/RasterizationRows_kernel.cuh       | 51 +++++++++++++------
+ 1 file changed, 35 insertions(+), 16 deletions(-)
+
+diff --git a/src/kernels/raster/RasterizationRows_kernel.cuh b/src/kernels/raster/RasterizationRows_kernel.cuh
+index 4514404f..bcd50564 100644
+--- a/src/kernels/raster/RasterizationRows_kernel.cuh
++++ b/src/kernels/raster/RasterizationRows_kernel.cuh
+@@ -274,8 +274,10 @@ __global__ void __launch_bounds__(32) raster_rows_bwd_kernel(
+     constexpr bool kAccum = accum_any(accum_mode);
+     // Shared memory decides how many blocks an SM holds, so nothing stays in it
+     // that the lanes can keep in registers.
+-    __shared__ __align__(16) float4 la[kB], lb[kB], lc[kB];   // x y a b | c opac cut r | g b index
+-    __shared__ __align__(16) float mat[3][2 * kB * 32];
++    __shared__ __align__(16) float4 la[kB], lb[kB];     // x y a b | c opac r g
++    __shared__ __align__(16) float2 lc[kB];             // b, index
++    __shared__ int32_t ids[kB];
++    __shared__ __align__(16) float mat[2][2 * kB * 32];
+     // The colour gradient and the densify weight, until every lane has its rows.
+     float4* const pix = reinterpret_cast<float4*>(&mat[0][0]);
+     __shared__ int32_t found[64];
+@@ -353,43 +355,61 @@ __global__ void __launch_bounds__(32) raster_rows_bwd_kernel(
+             b = rows[(size_t)n_isects + mine];
+             c = rows[2 * (size_t)n_isects + mine];
+         }
+-        b = {b.x, c.x, c.x * ec, c.y};
+-        c = {c.z, c.w, __int_as_float(mine), __int_as_float(mine >= 0 ? flatten_ids[mine] : -1)};
++        b = {b.x, c.x, c.y, c.z};
++        const int32_t id = mine >= 0 ? flatten_ids[mine] : -1;
+         for (int sub = 0; sub * kB < n; ++sub) {
+             __syncwarp();
+             if ((int)(lane / kB) == sub) {
+                 la[lane % kB] = a;
+                 lb[lane % kB] = b;
+-                lc[lane % kB] = c;
++                lc[lane % kB] = {c.w, __int_as_float(mine)};
++                ids[lane % kB] = id;
+             }
+             __syncwarp();
++            float ow[kB];       // this lane's two pixels in every splat's opacity gradient
+             #pragma unroll
+             for (int i = 0; i < kB; ++i) {
+-                const float4 a = la[i], b = lb[i], c = lc[i];
++                const float4 a = la[i], b = lb[i];
++                const float2 c = lc[i];
++                const float cut = b.y * ec;
++                ow[i] = 0.0f;
+                 const float dx = a.x - fx, dy = a.y - fy;
+                 const float k0 = dx * a.z * dx, k1 = dx * a.w;
+                 #pragma unroll
+                 for (int h = 0; h < 2; ++h) {
+                     const float e = dy - 4.0f * h;
+-                    const float full = exp2_neg(e * (e * b.x + k1) + k0) * b.y - b.z;
++                    const float full = exp2_neg(e * (e * b.x + k1) + k0) * b.y - cut;
+                     const float clipped = fminf(full, 0.999f);
+                     // Not taken is alpha 0, which leaves the pixel as it is.
+-                    const bool take = (clipped > ALPHA_THRESHOLD) & (__float_as_int(c.z) <= last[h]);
++                    const bool take = (clipped > ALPHA_THRESHOLD) & (__float_as_int(c.y) <= last[h]);
+                     const float alpha = take ? clipped : 0.0f;
+-                    const float d = b.w * vc[h].x + c.x * vc[h].y + c.y * vc[h].z - vT[h];
++                    const float d = b.z * vc[h].x + b.w * vc[h].y + c.x * vc[h].z - vT[h];
+                     T[h] *= __fdividef(1.0f, 1.0f - alpha);
+                     vT[h] += alpha * d;
+                     const float w = alpha * T[h], o = w * d;
+                     const bool open = take & (full <= 0.999f);
+                     const int m = h * kB * 32 + i * 32 + (lane ^ i);
+                     mat[0][m] = w;
+-                    mat[1][m] = open ? T[h] * d * b.z + o : 0.0f;
+-                    mat[2][m] = open ? o : 0.0f;
++                    mat[1][m] = open ? T[h] * d * cut + o : 0.0f;
++                    ow[i] += open ? o : 0.0f;
+                 }
+             }
++            // Eight lanes swap halves of what they hold and add: after three
++            // swaps lane s has splat s summed over its row of lanes. Seven
++            // shuffles instead of sixteen numbers through shared memory.
++            #pragma unroll
++            for (int d = kB / 2; d; d >>= 1) {
++                const bool high = lane & d;
++                #pragma unroll
++                for (int i = 0; i < d; ++i) {
++                    const float got = __shfl_xor_sync(~0u, high ? ow[i] : ow[i + d], d);
++                    ow[i] = (high ? ow[i + d] : ow[i]) + got;
++                }
++            }
++            float ro = ow[0];
+             __syncwarp();
+             float m0[2] = {0.0f, 0.0f}, m1[2] = {0.0f, 0.0f}, m2[2] = {0.0f, 0.0f};
+-            float ro = 0.0f, rw = 0.0f, rt = 0.0f;
++            float rw = 0.0f, rt = 0.0f;
+             float3 rc = {0.0f, 0.0f, 0.0f};
+             #pragma unroll
+             for (int i = 0; i < 8; ++i) {
+@@ -397,12 +417,11 @@ __global__ void __launch_bounds__(32) raster_rows_bwd_kernel(
+                 #pragma unroll
+                 for (int h = 0; h < 2; ++h) {
+                     const int m = h * kB * 32 + row;
+-                    const float w = mat[0][m], g = mat[1][m], o = mat[2][m];
++                    const float w = mat[0][m], g = mat[1][m];
+                     const float4 v = pv[h][i];
+                     m0[h] += g;
+                     m1[h] += (float)i * g;
+                     m2[h] += (float)(i * i) * g;
+-                    ro += o;
+                     rc.x += w * v.x;
+                     rc.y += w * v.y;
+                     rc.z += w * v.z;
+@@ -446,9 +465,9 @@ __global__ void __launch_bounds__(32) raster_rows_bwd_kernel(
+             // The four lanes of a splat hold the same sums. They share out its
+             // row of the gradient, ten floats side by side: a sector that one
+             // instruction touches in eight places is one transfer to the L2.
+-            const float4 A = la[s], C = lc[s];
++            const float4 A = la[s];
+             const float2 B = *(const float2*)&lb[s];     // c opac
+-            const int32_t sid = __float_as_int(C.w);
++            const int32_t sid = ids[s];
+             static_assert(SCR2_XY == 0 && SCR2_CONIC == 2 && SCR2_OPAC == 5 &&
+                           SCR2_DEPTH == 6 && SCR2_RGB == 7);
+             float v0, v1;       // floats q and q + 4 of the row
+-- 
+2.56.1
+

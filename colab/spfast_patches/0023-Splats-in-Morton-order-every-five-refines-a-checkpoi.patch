@@ -1,0 +1,669 @@
+From f05e7e89d8fd3d6730ad3bc0a82b9043f49dad19 Mon Sep 17 00:00:00 2001
+From: kennyfs <kennyfs>
+Date: Sun, 27 Dec 2026 18:15:52 +0800
+Subject: [PATCH 23/25] Splats in Morton order every five refines; a checkpoint
+ keeps the peak weights
+
+Densification leaves neighbours in space far apart in memory, and every
+kernel that walks a picture's splats then reads one row a cache line.
+Permuting all per-splat buffers, the quantized ones decoded and encoded to
+new bounds, takes 0.5 ms off the projection backward, 0.24 off the forward
+and 0.17 off the rows at 3M splats: 18.7 -> 17.5 ms a picture in all.
+SS_SPLAT_ORDER=0 turns it off, =N sets the refines between.
+
+A resumed run started every peak weight (EngineState::MaxWeight) from the
+opacity and its dead test from the first threshold, so the first refine
+relocated a quarter of the model: 319221 splats of 1.2M where the run that
+was not stopped relocated 1014. Both are in full checkpoints now; the same
+resume relocates 961.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_015ExfGHjGhu7wK416K5kQ1u
+---
+ src/backend/tests/reorder_test.cpp | 167 ++++++++++++++++++++++
+ src/checkpoint/Adapt.cpp           |   1 +
+ src/core/PoolSlots.h               |   3 +-
+ src/engine/EngineCheckpoint.cpp    |  11 ++
+ src/engine/EngineDensify.cpp       | 120 ++++++++++++++++
+ src/kernels/densify/Reorder.cu     | 213 +++++++++++++++++++++++++++++
+ src/kernels/densify/Reorder.cuh    |  30 ++++
+ 7 files changed, 544 insertions(+), 1 deletion(-)
+ create mode 100644 src/backend/tests/reorder_test.cpp
+ create mode 100644 src/kernels/densify/Reorder.cu
+ create mode 100644 src/kernels/densify/Reorder.cuh
+
+diff --git a/src/backend/tests/reorder_test.cpp b/src/backend/tests/reorder_test.cpp
+new file mode 100644
+index 00000000..caeefb98
+--- /dev/null
++++ b/src/backend/tests/reorder_test.cpp
+@@ -0,0 +1,167 @@
++// kernels/densify/Reorder.cu against the codecs run on the host: every layout,
++// a splat count that ends inside a block, rows past it left alone.
++
++#ifdef SS_BACKEND_VULKAN
++int main() { return 0; }      // CUDA only
++#else
++#include "kernels/densify/Reorder.cuh"
++
++#include "backend/api/BackendRuntime.h"
++
++#include <algorithm>
++#include <cmath>
++#include <cstdio>
++#include <cstring>
++#include <numeric>
++#include <random>
++#include <vector>
++
++namespace {
++
++template<typename T>
++struct Dev {
++    T* p = nullptr;
++    size_t n;
++    explicit Dev(const std::vector<T>& v) : n(v.size()) {
++        p = (T*)backend::device_malloc(n * sizeof(T));
++        backend::memcpy_sync(p, v.data(), n * sizeof(T), backend::MemcpyKind::HostToDevice);
++    }
++    std::vector<T> host() const {
++        std::vector<T> v(n);
++        backend::device_synchronize();
++        backend::memcpy_sync(v.data(), p, n * sizeof(T), backend::MemcpyKind::DeviceToHost);
++        return v;
++    }
++    ~Dev() { backend::device_free(p); }
++};
++
++int failures = 0;
++
++template<int BITS, bool ADAM>
++void check(const char* name, ReorderLayout layout, int R, int64_t n, int64_t cap) {
++    using Adam = QuantizedAdamState<BITS, 256>;
++    using Value = QuantizedTensor<BITS == 4 ? 8 : BITS, 256>;
++    const bool blocks = layout == ReorderLayout::CellBlocks;
++    const ShQuantAddr at = layout == ReorderLayout::Paired
++        ? sh_quant_addr((uint32_t)R / 3u, 0) : ShQuantAddr{256, 0, R};
++    const int64_t cells = layout == ReorderLayout::Paired ? sh_fpbo_cells(cap, (uint32_t)R / 3u) : cap * R;
++    const int64_t nb = blocks ? (cells + 255) / 256 : (cap + 255) / 256;
++    const int per = ADAM ? Adam::kBytesPerCell : Value::kBytesPerCell, bf = ADAM ? 4 : 2;
++    std::mt19937 rng(7);
++    std::vector<uint8_t> q((size_t)cells * per);
++    for (auto& b : q) b = (uint8_t)rng();
++    std::vector<float> bd((size_t)nb * bf);
++    std::uniform_real_distribution<float> u(-1.0f, 1.0f);
++    for (size_t i = 0; i < bd.size(); i += 2) {
++        const float a = u(rng), b = u(rng);
++        bd[i] = std::min(a, b);
++        bd[i + 1] = std::max(a, b);
++    }
++    std::vector<int32_t> perm((size_t)n);
++    std::iota(perm.begin(), perm.end(), 0);
++    std::shuffle(perm.begin(), perm.end(), rng);
++    auto read = [&](const std::vector<uint8_t>& p, const std::vector<float>& b, int64_t i, int c, float out[2],
++                    float step[2]) {
++        const int64_t cell = at.cell(at.base(i), c), s = (blocks ? cell : i) / 256;
++        if constexpr (ADAM) {
++            float4 mm;
++            std::memcpy(&mm, &b[(size_t)s * 4], 16);
++            const float2 v = Adam::decode_us(p.data(), cell, mm);
++            out[0] = v.x; out[1] = v.y;
++            step[0] = (mm.y - mm.x) / Adam::kQMax; step[1] = (mm.w - mm.z) / Adam::kQMax;
++        } else {
++            float2 mm;
++            std::memcpy(&mm, &b[(size_t)s * 2], 8);
++            out[0] = out[1] = Value::decode_v(p.data(), cell, mm);
++            step[0] = step[1] = (mm.y - mm.x) / Value::kQMax;
++        }
++    };
++    Dev<uint8_t> dq(q), out(q);
++    Dev<float> db(bd), outb(bd);
++    Dev<int32_t> dp(perm);
++    reorder_quant(n, cap, R, layout, BITS, ADAM, dp.p, dq.p, db.p, out.p, outb.p);
++    const auto q2 = out.host();
++    const auto b2 = outb.host();
++    double worst = 0.0;
++    for (int64_t i = 0; i < cap; ++i)
++        for (int c = 0; c < R; ++c) {
++            float a[2], b[2], sa[2], sb[2];
++            read(q, bd, i < n ? perm[(size_t)i] : i, c, a, sa);
++            read(q2, b2, i, c, b, sb);
++            for (int h = 0; h < 2; ++h)      // off by the new rounding at most
++                worst = std::max(worst, (double)std::fabs(a[h] - b[h]) / std::max(0.5 * sb[h] + 1e-6, 1e-9));
++        }
++    const bool ok = worst < 1.02;
++    if (!ok) ++failures;
++    std::printf("%-28s R %2d: worst error %.3f of the rounding  %s\n", name, R, worst, ok ? "ok" : "FAILED");
++}
++
++void check_rows(int words, int64_t n, int64_t cap) {
++    std::mt19937 rng(3);
++    std::vector<uint16_t> v((size_t)cap * words);
++    for (auto& x : v) x = (uint16_t)rng();
++    std::vector<int32_t> perm((size_t)n);
++    std::iota(perm.begin(), perm.end(), 0);
++    std::shuffle(perm.begin(), perm.end(), rng);
++    Dev<uint16_t> a(v), b(v);
++    Dev<int32_t> p(perm);
++    reorder_rows(n, words, p.p, a.p, b.p);
++    const auto r = b.host();
++    bool ok = true;
++    for (int64_t i = 0; i < cap; ++i)
++        ok &= !std::memcmp(&r[(size_t)i * words], &v[(size_t)(i < n ? perm[(size_t)i] : i) * words], (size_t)words * 2);
++    if (!ok) ++failures;
++    std::printf("rows of %d units: %s\n", words, ok ? "ok" : "FAILED");
++}
++
++// Every splat once, and neighbours in the order near each other in space.
++void check_place(int64_t n) {
++    std::mt19937 rng(5);
++    std::uniform_real_distribution<float> u(-1.0f, 1.0f);
++    std::vector<float3> p((size_t)n);
++    for (auto& q : p) q = {u(rng), u(rng), u(rng)};
++    p[17] = {NAN, 0.0f, 0.0f};
++    p[23] = {50.0f, 0.0f, 0.0f};
++    Dev<float3> d(p);
++    Dev<uint8_t> w(std::vector<uint8_t>(reorder_order_bytes(n)));
++    const int32_t* order = reorder_by_place(n, d.p, w.p);
++    std::vector<int32_t> r((size_t)n);
++    backend::device_synchronize();
++    backend::memcpy_sync(r.data(), order, r.size() * 4, backend::MemcpyKind::DeviceToHost);
++    std::vector<char> seen((size_t)n, 0);
++    for (int32_t i : r) if (i >= 0 && i < n) seen[(size_t)i] = 1;
++    const bool all = std::count(seen.begin(), seen.end(), 1) == n;
++    double gap = 0.0;
++    for (size_t i = 1; i < r.size(); ++i) {
++        const float3 a = p[(size_t)r[i - 1]], b = p[(size_t)r[i]];
++        const double e = std::hypot(a.x - b.x, a.y - b.y, a.z - b.z);
++        if (e < 10.0) gap += e / (double)n;
++    }
++    const double spacing = 2.0 / std::cbrt((double)n);
++    const bool ok = all && gap < 3.0 * spacing;
++    if (!ok) ++failures;
++    std::printf("by place: %s, neighbours %.2f spacings apart  %s\n", all ? "every splat once" : "SPLATS LOST",
++                gap / spacing, ok ? "ok" : "FAILED");
++}
++
++}  // namespace
++
++int main() {
++    check_place(100000);
++    const int64_t n = 10007, cap = 12000;
++    for (int w : {2, 4, 6, 8, 45, 90}) check_rows(w, n, cap);
++    for (int R : {1, 3, 4}) check<16, true>("adam 16, splat blocks", ReorderLayout::SplatBlocks, R, n, cap);
++    for (int R : {9, 24, 45}) {
++        check<8, true>("adam 8, cell blocks", ReorderLayout::CellBlocks, R, n, cap);
++        check<4, true>("adam 4, cell blocks", ReorderLayout::CellBlocks, R, n, cap);
++        check<8, true>("adam 8, paired", ReorderLayout::Paired, R, n, cap);
++        check<4, true>("adam 4, paired", ReorderLayout::Paired, R, n, cap);
++        check<8, false>("value 8, cell blocks", ReorderLayout::CellBlocks, R, n, cap);
++        check<16, false>("value 16, cell blocks", ReorderLayout::CellBlocks, R, n, cap);
++        check<8, false>("value 8, paired", ReorderLayout::Paired, R, n, cap);
++        check<16, false>("value 16, paired", ReorderLayout::Paired, R, n, cap);
++    }
++    std::printf("reorder_test: %s\n", failures ? "FAILED" : "PASSED");
++    return failures ? 1 : 0;
++}
++#endif
+diff --git a/src/checkpoint/Adapt.cpp b/src/checkpoint/Adapt.cpp
+index f5f01dd3..2359ff1d 100644
+--- a/src/checkpoint/Adapt.cpp
++++ b/src/checkpoint/Adapt.cpp
+@@ -266,6 +266,7 @@ std::optional<SlotClass> classify(const std::string& name) {
+         if (it != kAttrCh.end()) { SlotClass c; c.ch = it->second; return c; }
+     }
+     if (name == "eng.radii")        { SlotClass c; c.ch = 1; return c; }
++    if (name == "eng.max_weight")   { SlotClass c; c.ch = 1; return c; }
+     if (name == "eng.accum_buffer") { SlotClass c; c.ch = 2; return c; }
+     if (name == "eng.projective_state")       { SlotClass c; c.ch = 4; return c; }
+     if (name == "eng.projective_information") { SlotClass c; c.ch = 1; return c; }
+diff --git a/src/core/PoolSlots.h b/src/core/PoolSlots.h
+index f3cf2942..fb8bb1fd 100644
+--- a/src/core/PoolSlots.h
++++ b/src/core/PoolSlots.h
+@@ -130,10 +130,11 @@ enum class SaveClass : uint8_t {
+   X(EngProjectiveInformation, "eng.projective_information", Splat, Resume) \
+   X(EngProjectiveAngularBound, "eng.projective_angular_bound", Splat, Never) \
+   X(EngProjectiveCenters, "eng.projective_centers", Other, Never) \
+-  X(EngMaxWeight                   , "eng.max_weight",                    Splat    , Never) \
++  X(EngMaxWeight                   , "eng.max_weight",                    Splat    , Resume) \
+   X(EngDensifyWorldGradScore       , "eng.densify.world_grad_score",      Splat    , Never) \
+   X(EngDensifySampleScore          , "eng.densify.sample_score",          Splat    , Never) \
+   X(EngDensifyOversize             , "eng.densify.oversize",              Splat    , Never) \
++  X(EngReorder                     , "eng.reorder",                       Other    , Never) \
+   X(EngLearnedScoreStats           , "eng.densify.learned_score_stats",   Other    , Never) \
+   X(EngRegionWeight                , "eng.region.weight",                 Splat    , Never) \
+   X(EngRegionProgram               , "eng.region.program",                Other    , Never) \
+diff --git a/src/engine/EngineCheckpoint.cpp b/src/engine/EngineCheckpoint.cpp
+index 93030e81..48cf2d40 100644
+--- a/src/engine/EngineCheckpoint.cpp
++++ b/src/engine/EngineCheckpoint.cpp
+@@ -66,6 +66,10 @@ static std::string _build_state_json(EngineState& s, int step, bool full) {
+     j << "  \"use_fused_proj_bwd_optim\": " << b(s.optim.fused_state_active) << ",\n";
+     j << "  \"use_per_splat_bias_correction\": "
+       << b(s.optim.use_per_splat_bias_correction) << ",\n";
++    // What eng.max_weight is stored relative to (EngineState::MaxWeight).
++    j << "  \"max_weight_base_step\": " << s.max_weight.base_step << ",\n";
++    j << "  \"max_weight_dead_below_e9\": "
++      << (int64_t)std::llround((double)s.max_weight.dead_below * 1e9) << ",\n";
+     j << "  \"camera\": {\"num\": " << s.camera.num
+       << ", \"width\": " << s.camera.width
+       << ", \"height\": " << s.camera.height
+@@ -639,6 +643,13 @@ int engine_load_checkpoint(std::string input_dir, bool restore_projective_depth)
+             s.projective_state.resize(slot,s.max_num_splats);
+         if (slot == PoolSlot::EngProjectiveInformation)
+             s.projective_information.resize(slot,s.max_num_splats);
++        // Without it a resumed run starts every peak weight from the opacity
++        // and relocates all its faint splats at the first refine.
++        if (slot == PoolSlot::EngMaxWeight) {
++            s.max_weight.value.resize(slot, s.max_num_splats);
++            s.max_weight.base_step = (int)_json_int(sj, "max_weight_base_step", 0);
++            s.max_weight.dead_below = (float)((double)_json_int(sj, "max_weight_dead_below_e9", 0) * 1e-9);
++        }
+ 
+         void*  ptr    = nullptr;
+         size_t nbytes = 0;
+diff --git a/src/engine/EngineDensify.cpp b/src/engine/EngineDensify.cpp
+index 15dc9880..746d16a2 100644
+--- a/src/engine/EngineDensify.cpp
++++ b/src/engine/EngineDensify.cpp
+@@ -9,8 +9,13 @@
+ #include <algorithm>
+ #include <cmath>
+ #include <cstdio>
++#include <cstdlib>
+ #include <vector>
+ 
++#ifndef SS_BACKEND_VULKAN
++#include "kernels/densify/Reorder.cuh"
++#endif
++
+ 
+ // Helper: build DeviceVector<T> from TorchTensorView (non-owning view).
+ template<typename T>
+@@ -235,6 +240,118 @@ void engine_max_weight_begin_step(int step, int max_steps, const DensifyConfig&
+ }
+ 
+ 
++#ifndef SS_BACKEND_VULKAN
++// Splats in Morton order: densification leaves neighbours in space far apart
++// in memory, and every kernel that walks a picture's splats then reads one row
++// a cache line. False when a live buffer has no rule here; nothing has moved.
++static bool _order_splats() {
++    EngineState& s = engine();
++    const int64_t n = s.cur_num_splats, cap = s.max_num_splats;
++    if (n < 2) return false;
++    DevicePool& pool = DevicePool::global();
++
++    struct Plain { PoolSlot slot; int words; };      // 2-byte units a row, 0 = by size
++    static const Plain kPlain[] = {
++        {PoolSlot::WorldMeans, 6}, {PoolSlot::WorldQuats, 8}, {PoolSlot::WorldScales, 6},
++        {PoolSlot::WorldOpacities, 2}, {PoolSlot::WorldFeaturesDc, 6}, {PoolSlot::WorldFeaturesSh, 0},
++        {PoolSlot::EngG1Means, 6}, {PoolSlot::EngG1Quats, 8}, {PoolSlot::EngG1Scales, 6},
++        {PoolSlot::EngG1Opacities, 2}, {PoolSlot::EngG1FeaturesDc, 6}, {PoolSlot::EngG1FeaturesSh, 0},
++        {PoolSlot::EngG2Means, 6}, {PoolSlot::EngG2Quats, 8}, {PoolSlot::EngG2Scales, 6},
++        {PoolSlot::EngG2Opacities, 2}, {PoolSlot::EngG2FeaturesDc, 6}, {PoolSlot::EngG2FeaturesSh, 0},
++        {PoolSlot::EngRadii, 2}, {PoolSlot::EngAccumBuffer, 4}, {PoolSlot::EngBiasCorrectionSteps, 2},
++        {PoolSlot::EngVisitCounters, 2}, {PoolSlot::EngMaxWeight, 2},
++        {PoolSlot::EngDensifySampleScore, 4}, {PoolSlot::EngDensifyOversize, 2},
++        {PoolSlot::EngRegionWeight, 2}, {PoolSlot::EngProjectiveState, 8},
++        {PoolSlot::EngProjectiveInformation, 2}, {PoolSlot::EngProjectiveAngularBound, 2}};
++    struct Quant { PoolSlot slot; int cells, bits; bool adam; ReorderLayout layout; };
++    const int sh = 3 * s.num_sh;
++    const Quant quant[] = {
++        {PoolSlot::EngMeansQfpbo, 3, 16, true, ReorderLayout::SplatBlocks},
++        {PoolSlot::EngQuatsQfpbo, 4, 16, true, ReorderLayout::SplatBlocks},
++        {PoolSlot::EngScalesQfpbo, 3, 16, true, ReorderLayout::SplatBlocks},
++        {PoolSlot::EngOpacitiesQfpbo, 1, 16, true, ReorderLayout::SplatBlocks},
++        {PoolSlot::EngFeaturesDcQfpbo, 3, 16, true, ReorderLayout::SplatBlocks},
++        {PoolSlot::EngShQuant, sh, s.optim.sh_optim_bits, true, ReorderLayout::CellBlocks},
++        {PoolSlot::EngShQuantFpbo, sh, s.optim.sh_optim_bits, true, ReorderLayout::Paired},
++        {PoolSlot::EngWorldShVq8, sh, 8, false, ReorderLayout::CellBlocks},
++        {PoolSlot::EngWorldShVq8Fpbo, sh, 8, false, ReorderLayout::Paired},
++        {PoolSlot::EngWorldShVq16, sh, 16, false, ReorderLayout::CellBlocks},
++        {PoolSlot::EngWorldShVq16Fpbo, sh, 16, false, ReorderLayout::Paired}};
++
++    struct Live { void* p; size_t bytes; int words; };
++    std::vector<Live> plain;
++    size_t scratch = 0;
++    for (const Plain& b : kPlain) {
++        Live l{nullptr, 0, b.words};
++        if (!pool.lookup(b.slot, 0, l.p, l.bytes)) continue;
++        if (l.words == 0) {
++            if (l.bytes % (2 * (size_t)cap)) return false;
++            l.words = (int)(l.bytes / (2 * (size_t)cap));
++        }
++        l.bytes = std::min(l.bytes, (size_t)n * l.words * 2);
++        if (l.bytes < (size_t)n * l.words * 2) return false;
++        scratch = std::max(scratch, l.bytes);
++        plain.push_back(l);
++    }
++    auto known = [&](const std::string& name) {
++        for (const Plain& b : kPlain) if (name == slot_name(b.slot)) return true;
++        for (const Quant& q : quant) if (name.rfind(std::string(slot_name(q.slot)) + ".q", 0) == 0) return true;
++        return false;
++    };
++    for (const auto& live : pool.saved(SaveClass::Resume)) {
++        PoolSlot slot; uint32_t sub;
++        if (parse_saved_name(live.name, slot, sub) && slot_category(slot) == VramCategory::Splat &&
++            !known(live.name))
++            return false;
++    }
++    for (const Quant& q : quant) {
++        void *p, *b; size_t np, nb;
++        if (!pool.lookup(q.slot, kSubPacked, p, np) || !pool.lookup(q.slot, kSubBounds, b, nb)) continue;
++        if (q.bits != 8 && q.bits != 16 && !(q.bits == 4 && q.adam)) return false;
++        scratch = std::max(scratch, np + 16 + nb);
++    }
++
++    backend::device_synchronize();
++    DeviceVector<uint8_t> work;
++    const size_t at = (reorder_order_bytes(n) + 255) / 256 * 256;
++    work.resize(PoolSlot::EngReorder, (int64_t)(at + scratch));
++    const int32_t* perm = reorder_by_place(n, s.world.means.data_ptr(), work.data_ptr());
++    uint8_t* tmp = work.data_ptr() + at;
++    for (const Live& l : plain) {
++        reorder_rows(n, l.words, perm, l.p, tmp);
++        backend::memcpy_sync(l.p, tmp, l.bytes, backend::MemcpyKind::DeviceToDevice);
++    }
++    for (const Quant& q : quant) {
++        void *p, *b; size_t np, nb;
++        if (!pool.lookup(q.slot, kSubPacked, p, np) || !pool.lookup(q.slot, kSubBounds, b, nb)) continue;
++        // Cells no splat owns come back as they were.
++        backend::memcpy_sync(tmp, p, np, backend::MemcpyKind::DeviceToDevice);
++        float* bounds = (float*)(tmp + (np + 15) / 16 * 16);
++        reorder_quant(n, cap, q.cells, q.layout, q.bits, q.adam, perm, (const uint8_t*)p, (const float*)b,
++                      tmp, bounds);
++        backend::memcpy_sync(p, tmp, np, backend::MemcpyKind::DeviceToDevice);
++        backend::memcpy_sync(b, bounds,
++                             (size_t)reorder_quant_bounds(n, q.cells, q.layout) * (q.adam ? 16 : 8),
++                             backend::MemcpyKind::DeviceToDevice);
++    }
++    backend::device_synchronize();
++    ++s.pca_reg.splat_epoch;
++    return true;
++}
++
++// SS_SPLAT_ORDER=0: leave the splats where densification put them; =N: every N refines.
++static void _order_splats_sometimes() {
++    static const int every = [] {
++        const char* v = spirula::env("SPLAT_ORDER");
++        return v && *v ? std::atoi(v) : 5;
++    }();
++    static int count = 0;
++    static bool can = true;
++    if (every <= 0 || !can || count++ % every != 0) return;
++    can = _order_splats();
++}
++#endif
++
+ int engine_densify_step(int step, int max_steps, const DensifyConfig& cfg) {
+     StepTimingScope timing(StepPart::Densify, StepScale::Splats);
+     int64_t cur_num_splats = engine().cur_num_splats;
+@@ -720,5 +837,8 @@ int engine_densify_step(int step, int max_steps, const DensifyConfig& cfg) {
+     }
+     engine().cur_num_splats = cur_num_splats + num_added;
+     DevicePool::global().set_splat_counts(engine().cur_num_splats, engine().max_num_splats);
++#ifndef SS_BACKEND_VULKAN
++    if (do_densify) _order_splats_sometimes();
++#endif
+     return num_added;
+ }
+diff --git a/src/kernels/densify/Reorder.cu b/src/kernels/densify/Reorder.cu
+new file mode 100644
+index 00000000..ad336b14
+--- /dev/null
++++ b/src/kernels/densify/Reorder.cu
+@@ -0,0 +1,213 @@
++#include "kernels/densify/Reorder.cuh"
++
++#include "core/Common.cuh"
++
++#include <cub/device/device_radix_sort.cuh>
++
++#include <stdexcept>
++
++
++// Unsigned keys in the order of the floats, so that atomics take their minimum.
++__device__ __forceinline__ uint32_t _order_key(float f) {
++    const uint32_t b = __float_as_uint(f);
++    return b & 0x80000000u ? ~b : b | 0x80000000u;
++}
++__device__ __forceinline__ float _order_unkey(uint32_t k) {
++    return __uint_as_float(k & 0x80000000u ? k & 0x7fffffffu : ~k);
++}
++
++__global__ void reorder_box_kernel(const int64_t n, const float3* __restrict__ means,
++                                   uint32_t* __restrict__ box) {
++    uint32_t lo[3] = {~0u, ~0u, ~0u}, neg_hi[3] = {~0u, ~0u, ~0u};
++    for (int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; i < n;
++         i += (int64_t)gridDim.x * blockDim.x) {
++        const float3 p = means[i];
++        if (!isfinite(p.x + p.y + p.z)) continue;
++        lo[0] = min(lo[0], _order_key(p.x)); neg_hi[0] = min(neg_hi[0], _order_key(-p.x));
++        lo[1] = min(lo[1], _order_key(p.y)); neg_hi[1] = min(neg_hi[1], _order_key(-p.y));
++        lo[2] = min(lo[2], _order_key(p.z)); neg_hi[2] = min(neg_hi[2], _order_key(-p.z));
++    }
++    #pragma unroll
++    for (int c = 0; c < 3; ++c) {
++        #pragma unroll
++        for (int d = 16; d; d >>= 1) {
++            lo[c] = min(lo[c], __shfl_xor_sync(~0u, lo[c], d));
++            neg_hi[c] = min(neg_hi[c], __shfl_xor_sync(~0u, neg_hi[c], d));
++        }
++        if ((threadIdx.x & 31) == 0) {
++            atomicMin(box + c, lo[c]);
++            atomicMin(box + 3 + c, neg_hi[c]);
++        }
++    }
++}
++
++__global__ void reorder_keys_kernel(const int64_t n, const float3* __restrict__ means,
++                                    const uint32_t* __restrict__ box,
++                                    uint64_t* __restrict__ keys, int32_t* __restrict__ vals) {
++    const int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
++    if (i >= n) return;
++    const float v[3] = {means[i].x, means[i].y, means[i].z};
++    float size = 1e-30f;
++    #pragma unroll
++    for (int c = 0; c < 3; ++c)
++        size = fmaxf(size, -_order_unkey(box[3 + c]) - _order_unkey(box[c]));
++    uint64_t key = 0;
++    #pragma unroll
++    for (int c = 0; c < 3; ++c) {
++        const float t = (v[c] - _order_unkey(box[c])) / size * 2097151.0f;
++        uint64_t q = (uint64_t)fminf(fmaxf(t, 0.0f), 2097151.0f);     // NaN goes to 0
++        q = (q | q << 32) & 0x001f00000000ffffull;
++        q = (q | q << 16) & 0x001f0000ff0000ffull;
++        q = (q | q << 8) & 0x100f00f00f00f00full;
++        q = (q | q << 4) & 0x10c30c30c30c30c3ull;
++        q = (q | q << 2) & 0x1249249249249249ull;
++        key |= q << c;
++    }
++    keys[i] = key;
++    vals[i] = (int32_t)i;
++}
++
++const int32_t* reorder_by_place(int64_t n, const float3* means, void* scratch) {
++    uint32_t* box = (uint32_t*)scratch;
++    uint64_t* keys = (uint64_t*)((char*)scratch + 32);
++    int32_t* vals = (int32_t*)(keys + 2 * n);
++    CHECK_DEVICE_ERROR(cudaMemsetAsync(box, 0xff, 6 * sizeof(uint32_t)));
++    reorder_box_kernel<<<256, 256>>>(n, means, box);
++    CHECK_DEVICE_ERROR(cudaGetLastError());
++    cub::DoubleBuffer<uint64_t> k(keys, keys + n);
++    cub::DoubleBuffer<int32_t> v(vals, vals + n);
++    reorder_keys_kernel<<<_LAUNCH_ARGS_1D(n, 256)>>>(n, means, box, k.Current(), v.Current());
++    CHECK_DEVICE_ERROR(cudaGetLastError());
++    CUB_WRAPPER(cub::DeviceRadixSort::SortPairs, k, v, (int)n, 0, 63);
++    CHECK_DEVICE_ERROR(cudaGetLastError());
++    return v.Current();
++}
++
++
++template<typename Word>
++__global__ void reorder_rows_kernel(
++    const int64_t n, const int words, const int32_t* __restrict__ perm,
++    const Word* __restrict__ src, Word* __restrict__ dst
++) {
++    const int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
++    if (i >= n) return;
++    const int64_t from = (int64_t)perm[i] * words, to = i * words;
++    #pragma unroll 1
++    for (int w = 0; w < words; ++w) dst[to + w] = src[from + w];
++}
++
++void reorder_rows(int64_t n, int words, const int32_t* perm, const void* src, void* dst) {
++    if (n <= 0 || words <= 0) return;
++    if (words % 2 == 0)
++        reorder_rows_kernel<uint32_t><<<_LAUNCH_ARGS_1D(n, 256)>>>(
++            n, words / 2, perm, (const uint32_t*)src, (uint32_t*)dst);
++    else
++        reorder_rows_kernel<uint16_t><<<_LAUNCH_ARGS_1D(n, 256)>>>(
++            n, words, perm, (const uint16_t*)src, (uint16_t*)dst);
++    CHECK_DEVICE_ERROR(cudaGetLastError());
++}
++
++// One block of 256 threads a bound: reads its cells' values from where they
++// were, reduces the new bound, then encodes to it. Adam cells move as the
++// (u, log s) they are stored as, so nothing is lost beyond the rounding.
++template<int BITS, bool ADAM, ReorderLayout L>
++__global__ void reorder_quant_kernel(
++    const int64_t n, const int64_t capacity, const int R, const int32_t* __restrict__ perm,
++    const uint8_t* __restrict__ src, const float* __restrict__ src_bounds,
++    uint8_t* __restrict__ dst, float* __restrict__ dst_bounds
++) {
++    using Adam = QuantizedAdamState<BITS, 256>;
++    using Value = QuantizedTensor<BITS == 4 ? 8 : BITS, 256>;
++    constexpr bool kCells = L == ReorderLayout::CellBlocks;
++    const int64_t b = blockIdx.x, k = b * 256 + threadIdx.x;
++    const ShQuantAddr at = L == ReorderLayout::Paired
++        ? sh_quant_addr((uint32_t)R / 3u, 0) : ShQuantAddr{256, 0, R};
++    const int64_t i = kCells ? k / R : k;
++    const int c0 = kCells ? (int)(k - i * R) : 0, c1 = kCells ? c0 + 1 : R;
++    const bool in = i < capacity;
++    const int64_t from = in && i < n ? (int64_t)perm[i] : i;
++    const int64_t from0 = at.base(from), to0 = at.base(i);
++    auto read = [&](int c) -> float2 {
++        const int64_t cell = at.cell(from0, c), s = kCells ? cell / 256 : from / 256;
++        if constexpr (ADAM) {
++            return Adam::decode_us(src, cell, ((const float4*)src_bounds)[s]);
++        } else {
++            const float v = Value::decode_v(src, cell, ((const float2*)src_bounds)[s]);
++            return {v, v};
++        }
++    };
++    // Bounds as (max of -v, max of v), for both halves.
++    float m[4] = {-INFINITY, -INFINITY, -INFINITY, -INFINITY};
++    if (in)
++        #pragma unroll 1
++        for (int c = c0; c < c1; ++c) {
++            const float2 v = read(c);
++            m[0] = fmaxf(m[0], -v.x); m[1] = fmaxf(m[1], v.x);
++            m[2] = fmaxf(m[2], -v.y); m[3] = fmaxf(m[3], v.y);
++        }
++    __shared__ float part[8][4];
++    __syncwarp();
++    #pragma unroll
++    for (int h = 0; h < 4; ++h) {
++        #pragma unroll
++        for (int d = 16; d; d >>= 1) m[h] = fmaxf(m[h], __shfl_xor_sync(~0u, m[h], d));
++        if ((threadIdx.x & 31) == 0) part[threadIdx.x >> 5][h] = m[h];
++    }
++    __syncthreads();
++    #pragma unroll
++    for (int h = 0; h < 4; ++h)
++        #pragma unroll
++        for (int w = 0; w < 8; ++w) m[h] = fmaxf(m[h], part[w][h]);
++    if (!(m[1] >= -m[0])) m[0] = m[1] = 0.0f;
++    if (!(m[3] >= -m[2])) m[2] = m[3] = 0.0f;
++    const float4 mm = {-m[0], m[1], -m[2], m[3]};
++    if (threadIdx.x == 0) {
++        if constexpr (ADAM) ((float4*)dst_bounds)[b] = mm;
++        else ((float2*)dst_bounds)[b] = {mm.x, mm.y};
++    }
++    if (!in) return;
++    #pragma unroll 1
++    for (int c = c0; c < c1; ++c) {
++        const float2 v = read(c);
++        const int64_t cell = at.cell(to0, c);
++        if constexpr (ADAM) Adam::encode_us(dst, cell, v.x, v.y, mm);
++        else Value::encode_v(dst, cell, v.x, {mm.x, mm.y});
++    }
++}
++
++int64_t reorder_quant_bounds(int64_t n, int R, ReorderLayout layout) {
++    return ((layout == ReorderLayout::CellBlocks ? n * R : n) + 255) / 256;
++}
++
++void reorder_quant(int64_t n, int64_t capacity, int R, ReorderLayout layout,
++                   int bits, bool adam, const int32_t* perm,
++                   const uint8_t* src, const float* src_bounds, uint8_t* dst, float* dst_bounds) {
++    if (n <= 0 || R <= 0) return;
++    if (!(bits == 8 || bits == 16 || (bits == 4 && adam)))
++        throw std::runtime_error("reorder_quant: unsupported bits");
++    const unsigned grid = (unsigned)reorder_quant_bounds(n, R, layout);
++    auto launch = [&](auto bb, auto ad, auto ll) {
++        reorder_quant_kernel<decltype(bb)::value, decltype(ad)::value, decltype(ll)::value>
++            <<<grid, 256>>>(n, capacity, R, perm, src, src_bounds, dst, dst_bounds);
++    };
++    auto by_layout = [&](auto bb, auto ad) {
++        using C = std::integral_constant<ReorderLayout, ReorderLayout::CellBlocks>;
++        using S = std::integral_constant<ReorderLayout, ReorderLayout::SplatBlocks>;
++        using P = std::integral_constant<ReorderLayout, ReorderLayout::Paired>;
++        if (layout == ReorderLayout::CellBlocks) launch(bb, ad, C{});
++        else if (layout == ReorderLayout::SplatBlocks) launch(bb, ad, S{});
++        else launch(bb, ad, P{});
++    };
++    using B4 = std::integral_constant<int, 4>;
++    using B8 = std::integral_constant<int, 8>;
++    using B16 = std::integral_constant<int, 16>;
++    if (adam) {
++        if (bits == 4) by_layout(B4{}, std::true_type{});
++        else if (bits == 8) by_layout(B8{}, std::true_type{});
++        else by_layout(B16{}, std::true_type{});
++    } else {
++        if (bits == 8) by_layout(B8{}, std::false_type{});
++        else by_layout(B16{}, std::false_type{});
++    }
++    CHECK_DEVICE_ERROR(cudaGetLastError());
++}
+diff --git a/src/kernels/densify/Reorder.cuh b/src/kernels/densify/Reorder.cuh
+new file mode 100644
+index 00000000..f63daf21
+--- /dev/null
++++ b/src/kernels/densify/Reorder.cuh
+@@ -0,0 +1,30 @@
++#pragma once
++
++// Moves every splat to another row: rows[i] = rows[perm[i]] for i < n, for the
++// plain per-splat buffers and for the three quantized layouts
++// (docs/notes/sh-quant-layout.md). Results go to `dst`; the caller copies back.
++
++#include <core/Tensor.h>
++
++enum class ReorderLayout : int {
++    CellBlocks  = 0,   // a splat's cells side by side, one bound per 256 cells
++    SplatBlocks = 1,   // a splat's cells side by side, one bound per 256 splats
++    Paired      = 2,   // the FPBO SH layout, one bound per 256 splats
++};
++
++// The splats along a Morton curve through their centres: perm[rank] = splat,
++// inside `scratch` (reorder_order_bytes(n)).
++inline size_t reorder_order_bytes(int64_t n) { return 32 + (size_t)n * 24; }
++const int32_t* reorder_by_place(int64_t n, const float3* means, void* scratch);
++
++// words: 2-byte units a row
++void reorder_rows(int64_t n, int words, const int32_t* perm, const void* src, void* dst);
++
++// Bounds that the cells of splats [0, n) use, i.e. how many the call writes.
++int64_t reorder_quant_bounds(int64_t n, int cells_per_splat, ReorderLayout layout);
++
++// adam: cells of (u, log s) with float4 bounds, else one value with float2.
++// Cells of rows n .. capacity stay where they are.
++void reorder_quant(int64_t n, int64_t capacity, int cells_per_splat, ReorderLayout layout,
++                   int bits, bool adam, const int32_t* perm,
++                   const uint8_t* src, const float* src_bounds, uint8_t* dst, float* dst_bounds);
+-- 
+2.56.1
+

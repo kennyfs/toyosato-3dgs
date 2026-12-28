@@ -1,0 +1,191 @@
+From dbf12cccc29518da3a656914796dd37730a2180d Mon Sep 17 00:00:00 2001
+From: kennyfs <kennyfs>
+Date: Sun, 27 Dec 2026 14:17:46 +0800
+Subject: [PATCH 07/25] Projection forward: threads share out the visible
+ splats of 16 mask blocks; SS_RASTER_STOP
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_015ExfGHjGhu7wK416K5kQ1u
+---
+ .../projection/ProjectionPackedFwd_kernel.cuh | 74 ++++++++++++-------
+ .../raster/RasterizationEval3DFwd_kernel.cuh  |  2 +-
+ .../raster/RasterizationRows_kernel.cuh       | 12 ++-
+ 3 files changed, 60 insertions(+), 28 deletions(-)
+
+diff --git a/src/kernels/projection/ProjectionPackedFwd_kernel.cuh b/src/kernels/projection/ProjectionPackedFwd_kernel.cuh
+index 0067ef36..4045e951 100644
+--- a/src/kernels/projection/ProjectionPackedFwd_kernel.cuh
++++ b/src/kernels/projection/ProjectionPackedFwd_kernel.cuh
+@@ -87,6 +87,9 @@ __global__ void projection_packed_mask_kernel(
+ }
+ 
+ 
++// Mask blocks a block of the forward kernel takes.
++#define SS_PFWD_GROUP 16
++
+ template<typename SplatPrimitive, CameraModelType camera_model,
+          CameraDistortionType distortion, int VALUE_BITS = 32>
+ __global__ void projection_packed_fwd_kernel(
+@@ -110,40 +113,59 @@ __global__ void projection_packed_fwd_kernel(
+     const uint8_t* __restrict__ sh_value_packed = nullptr,
+     const float2* __restrict__ sh_value_bounds  = nullptr,
+     const uint32_t num_sh_buffer = 0,
+-    const int64_t  sh_bounds_stride = 0
++    const int64_t  sh_bounds_stride = 0,
++    const uint32_t n_blocks = 0         // of the mask
+ ) {
+-    // parallelize over C * N.
+-    __shared__ uint32_t sh_bits[SS_PMASK_WORDS];
+-    const uint32_t tid = threadIdx.x;
+-    if (tid < SS_PMASK_WORDS)
+-        sh_bits[tid] = mask_bits[blockIdx.x * SS_PMASK_WORDS + tid];
++    // A block takes SS_PFWD_GROUP blocks of the mask. Few of the splats are in
++    // view, so its threads share out the set bits instead of each owning a
++    // splat: thread k takes the k-th one, then the k + 128th.
++    constexpr uint32_t kWords = SS_PFWD_GROUP * SS_PMASK_WORDS;
++    __shared__ uint32_t sh_bits[kWords];
++    __shared__ uint32_t sh_before[kWords + 1];      // set bits before each word
++    const uint32_t tid = threadIdx.x, first = blockIdx.x * SS_PFWD_GROUP;
++    for (uint32_t k = tid; k < kWords; k += blockDim.x)
++        sh_bits[k] = first + k / SS_PMASK_WORDS < n_blocks
++            ? mask_bits[first * SS_PMASK_WORDS + k] : 0u;
+     __syncthreads();
++    if (tid <= kWords) {
++        uint32_t n = 0;
++        for (uint32_t k = 0; k < tid; ++k) n += __popc(sh_bits[k]);
++        sh_before[tid] = n;
++    }
++    __syncthreads();
++    static_assert(kWords < SS_PMASK_BLOCK && (kWords & (kWords - 1)) == 0);
++    const uint32_t total = sh_before[kWords];
++    const int32_t out_first = first == 0 ? 0 : block_scan[first - 1];
+ 
+-    const uint32_t word = sh_bits[tid >> 5];
+-    if (!((word >> (tid & 31)) & 1u))
+-        return;
+-
+-    // Output slot = scanned count of the blocks before this one + the bits set
+-    // below this thread inside it. Out-of-range lanes never set a bit, so the
+-    // range test above is implicit.
+-    int32_t out_idx = blockIdx.x == 0 ? 0 : block_scan[blockIdx.x - 1];
+-    for (uint32_t k = 0; k < (tid >> 5); ++k)
+-        out_idx += __popc(sh_bits[k]);
+-    out_idx += __popc(word & ((1u << (tid & 31)) - 1u));
++    for (uint32_t rank = tid; rank < total; rank += blockDim.x) {
++    uint32_t at = 0;
++    for (uint32_t half = kWords / 2; half > 0; half /= 2)
++        if (sh_before[at + half] <= rank) at += half;
++    // The bit of this word with `left` set bits below it.
++    uint32_t word = sh_bits[at], left = rank - sh_before[at], bit = 0;
++    for (uint32_t half = 16; half > 0; half /= 2) {
++        const uint32_t low = __popc(word & ((1u << half) - 1u));
++        if (left >= low) {
++            left -= low;
++            word >>= half;
++            bit += half;
++        }
++    }
++    const int32_t out_idx = out_first + (int32_t)rank;
+ 
+-    const uint32_t idx = blockIdx.x * SS_PMASK_BLOCK + tid;
++    const uint32_t idx = first * SS_PMASK_BLOCK + at * 32 + bit;
+     const uint32_t gid = idx / C; // gaussian id (see the mask kernel)
+     const uint32_t cid = idx % C; // camera id
+ 
+     // Load camera
+-    viewmats += cid * 16;
++    const float* __restrict__ vm = viewmats + cid * 16;
+     float4 intrin = intrins[cid];
+     float3x3 R = {
+-        viewmats[0], viewmats[1], viewmats[2],  // 1st row
+-        viewmats[4], viewmats[5], viewmats[6],  // 2nd row
+-        viewmats[8], viewmats[9], viewmats[10],  // 3rd row
++        vm[0], vm[1], vm[2],  // 1st row
++        vm[4], vm[5], vm[6],  // 2nd row
++        vm[8], vm[9], vm[10],  // 3rd row
+     };
+-    float3 t = { viewmats[3], viewmats[7], viewmats[11] };
++    float3 t = { vm[3], vm[7], vm[11] };
+     float fx = intrin.x, fy = intrin.y, cx = intrin.z, cy = intrin.w;
+     ProjCameraT<distortion> cam = {
+         R, t, fx, fy, cx, cy,
+@@ -181,6 +203,7 @@ __global__ void projection_packed_fwd_kernel(
+     splat_screen.store(splats_screen, out_idx);
+     if (radii != nullptr)
+         atomicMax(&radii[gid], radius);
++    }
+ }
+ 
+ 
+@@ -237,15 +260,16 @@ void projection_packed_fwd_kernel_wrapper(
+     const int64_t sh_bounds_stride
+ ) {
+     constexpr uint block = SS_PMASK_BLOCK;
++    const uint32_t n_blocks = _CEIL_DIV(C*N, block);
+     #define _LAUNCH(VB) \
+         projection_packed_fwd_kernel<SplatPrimitive, camera_model, distortion, VB> \
+-        <<<_CEIL_DIV(C*N, block), block, 0, stream>>>( \
++        <<<_CEIL_DIV(n_blocks, SS_PFWD_GROUP), block, 0, stream>>>( \
+             C, N, \
+             splats_world, viewmats, intrins, dist_coeffs_buffer, \
+             image_width, image_height, \
+             mask_bits, block_scan, \
+             camera_ids, gaussian_ids, aabbs, sorting_depths, radii, splats_screen, \
+-            sh_value_packed, sh_value_bounds, num_sh_buffer, sh_bounds_stride)
++            sh_value_packed, sh_value_bounds, num_sh_buffer, sh_bounds_stride, n_blocks)
+     if      (sh_value_bits == 8)  { _LAUNCH(8); }
+     else if (sh_value_bits == 16) { _LAUNCH(16); }
+     else                          { _LAUNCH(32); }
+diff --git a/src/kernels/raster/RasterizationEval3DFwd_kernel.cuh b/src/kernels/raster/RasterizationEval3DFwd_kernel.cuh
+index 585a35ca..b687f0a6 100644
+--- a/src/kernels/raster/RasterizationEval3DFwd_kernel.cuh
++++ b/src/kernels/raster/RasterizationEval3DFwd_kernel.cuh
+@@ -398,7 +398,7 @@ void rasterize_to_pixels_fwd_kernel_wrapper(
+                 raster_rows_fwd_kernel<><<<grid, 32, 0, stream>>>(
+                     I, n_isects, keep.rows, keep.used, image_width, image_height,
+                     tile_width, tile_height, macro_log2, tile_offsets,
+-                    render_colors.rgbs, render_Ts, last_ids, kernel_cut);
++                    render_colors.rgbs, render_Ts, last_ids, kernel_cut, RasterRows::stop());
+                 keep.list = flatten_ids;
+                 keep.n = n_isects;
+                 keep.macro_log2 = macro_log2;
+diff --git a/src/kernels/raster/RasterizationRows_kernel.cuh b/src/kernels/raster/RasterizationRows_kernel.cuh
+index 9c71feee..3c346d16 100644
+--- a/src/kernels/raster/RasterizationRows_kernel.cuh
++++ b/src/kernels/raster/RasterizationRows_kernel.cuh
+@@ -32,6 +32,14 @@ struct RasterRows {
+     static size_t words(uint32_t n, size_t tiles, int macro_log2) {
+         return ((size_t)n / 32 + tiles) << (2 * macro_log2);
+     }
++    // SS_RASTER_STOP: a pixel is finished when no more than this gets through.
++    static float stop() {
++        static const float v = [] {
++            const char* e = spirula::env("RASTER_STOP");
++            return e == nullptr ? 1e-4f : (float)std::atof(e);
++        }();
++        return v;
++    }
+     template<typename T>
+     static bool grow(T*& p, size_t& cap, size_t need) {
+         if (need <= cap) return true;
+@@ -121,7 +129,7 @@ __global__ void __launch_bounds__(32) raster_rows_fwd_kernel(
+     const uint32_t tile_width, const uint32_t tile_height, const int macro_log2,
+     const int32_t* __restrict__ tile_offsets,
+     float3* __restrict__ render_rgb, float* __restrict__ render_Ts,
+-    int32_t* __restrict__ last_ids, const float kernel_cut
++    int32_t* __restrict__ last_ids, const float kernel_cut, const float stop
+ ) {
+     constexpr int kB = 8;
+     __shared__ __align__(16) float4 la[32], lb[32];   // x y a b | c opac cut r
+@@ -198,7 +206,7 @@ __global__ void __launch_bounds__(32) raster_rows_fwd_kernel(
+                     const float alpha = fminf(exp2_neg(e * (e * b.x + s1) + s0) * b.y - b.z, 0.999f);
+                     const float w = alpha * T[h], next = T[h] - w;
+                     const bool take = alpha > ALPHA_THRESHOLD;
+-                    const bool in = take & (next > 1e-4f) & !done[h];
++                    const bool in = take & (next > stop) & !done[h];
+                     done[h] = done[h] | (take & !in);
+                     const float wt = in ? w : 0.0f;
+                     C[h].x += b.w * wt;
+-- 
+2.56.1
+

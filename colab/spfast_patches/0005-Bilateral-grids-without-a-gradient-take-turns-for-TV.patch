@@ -1,0 +1,256 @@
+From 4a90d5145a11fcb33795c8a4a8e18353ea620128 Mon Sep 17 00:00:00 2001
+From: kennyfs <kennyfs>
+Date: Sun, 27 Dec 2026 13:42:19 +0800
+Subject: [PATCH 05/25] Bilateral grids without a gradient take turns for TV;
+ per-pixel loss sums only where there is a loss
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_015ExfGHjGhu7wK416K5kQ1u
+---
+ src/engine/EngineTrainStep.cpp            | 24 ++++++---
+ src/kernels/bilagrid/BilagridFusedAdam.cu | 61 +++++++++++++++++++----
+ src/kernels/loss/PerPixelLoss.cu          | 46 ++++++++++-------
+ 3 files changed, 96 insertions(+), 35 deletions(-)
+
+diff --git a/src/engine/EngineTrainStep.cpp b/src/engine/EngineTrainStep.cpp
+index 01210eca..898c815d 100644
+--- a/src/engine/EngineTrainStep.cpp
++++ b/src/engine/EngineTrainStep.cpp
+@@ -292,16 +292,24 @@ static void _engine_step_optim_and_densify(
+         engine().bilagrid_normal.enabled) {
+         engine_bilagrid_optim_step(step, cfg.bilagrid);
+ 
+-        float* tv_buf = DevicePool::global().acquire<float>(PoolSlot::EngBgTvReadout, 3);
+-        _engine_bilagrid_tv_into(tv_buf);
++        // Only read by the log: worked out in one step of ten.
+         static AsyncReadout<float> tv_readout(3);
+-        const float* h_tv = tv_readout.read_previous();
+-        if (h_tv) {
+-            if (engine().bilagrid_rgb.enabled)    loss_dict["bilagrid_tv"]        = h_tv[0];
+-            if (engine().bilagrid_depth.enabled)  loss_dict["bilagrid_depth_tv"]  = h_tv[1];
+-            if (engine().bilagrid_normal.enabled) loss_dict["bilagrid_normal_tv"] = h_tv[2];
++        static float last_tv[3];
++        static bool have_tv = false;
++        if (step % 10 == 0 || !have_tv) {
++            float* tv_buf = DevicePool::global().acquire<float>(PoolSlot::EngBgTvReadout, 3);
++            _engine_bilagrid_tv_into(tv_buf);
++            if (const float* h_tv = tv_readout.read_previous()) {
++                std::copy(h_tv, h_tv + 3, last_tv);
++                have_tv = true;
++            }
++            tv_readout.issue(tv_buf);
++        }
++        if (have_tv) {
++            if (engine().bilagrid_rgb.enabled)    loss_dict["bilagrid_tv"]        = last_tv[0];
++            if (engine().bilagrid_depth.enabled)  loss_dict["bilagrid_depth_tv"]  = last_tv[1];
++            if (engine().bilagrid_normal.enabled) loss_dict["bilagrid_normal_tv"] = last_tv[2];
+         }
+-        tv_readout.issue(tv_buf);
+     }
+ 
+     if (engine().ppisp.enabled) {
+diff --git a/src/kernels/bilagrid/BilagridFusedAdam.cu b/src/kernels/bilagrid/BilagridFusedAdam.cu
+index 2fa6ca1f..0bd75a46 100644
+--- a/src/kernels/bilagrid/BilagridFusedAdam.cu
++++ b/src/kernels/bilagrid/BilagridFusedAdam.cu
+@@ -20,6 +20,10 @@
+ // untouched cameras catch up across iterations -- this is the "lossless" mode
+ // the user signed off on.
+ 
++#include <algorithm>
++#include <cstdlib>
++#include <map>
++#include "core/Env.h"
+ #include "kernels/bilagrid/BilagridConfig.cuh"
+ #include "kernels/bilagrid/BilagridReader.cuh"
+ #include "core/Tensor.h"
+@@ -374,6 +378,12 @@ void fused_bilagrid_tv_adam(
+ // uniform relative precision across the orders of magnitude AdaGrad's
+ // accumulator spans during training. bounds is float2 per block (log-domain
+ // min/max).
++//
++// A grid has an image gradient only in the steps that show its picture, but
++// the TV term pulls on all of them in every step, which for thousands of
++// pictures costs more than anything the grids are for. So the step's own grids
++// are updated as they are, and the others take turns, one in `turns` a step,
++// with `turns` steps' worth of TV at once.
+ // ============================================================================
+ 
+ template<int BLOCK_SIZE, int C, bool QUANT, int QUANT_BITS, bool VALUE_QUANT>
+@@ -390,14 +400,27 @@ __global__ void fused_bilagrid_tv_adagrad_kernel(
+     int L, int H, int W,
+     float lr,
+     float tv_weight,
+-    float grad_scale
++    float grad_scale,
++    int turns, int first        // turns <= 1: every grid, every step
+ ) {
+     static constexpr float eps = 1e-15f;
+ 
++    int64_t block = blockIdx.x;
++    float weight = 1.0f;
++    if (turns > 1) {
++        const int per_grid = C * L * H * W / BLOCK_SIZE;
++        const int slot = blockIdx.x / per_grid;
++        const int grid = slot < C_batch ? cam_indices[slot] : (first + slot - C_batch) % N_grids;
++        for (int b = 0; b < min(slot, C_batch); ++b)
++            if (cam_indices[b] == grid) return;     // the step's own, done by that slot
++        if (slot >= C_batch) weight = (float)turns;
++        block = (int64_t)grid * per_grid + blockIdx.x % per_grid;
++    }
++
+     const int64_t total_cells =
+         (int64_t)N_grids * (int64_t)C * (int64_t)L * (int64_t)H * (int64_t)W;
+     const int64_t idx =
+-        (int64_t)blockIdx.x * BLOCK_SIZE + (int64_t)threadIdx.x;
++        block * BLOCK_SIZE + (int64_t)threadIdx.x;
+     const bool inside = idx < total_cells;
+ 
+     // Decode (cam, l, h, w, ci) -- same layout as Adam kernel.
+@@ -467,20 +490,20 @@ __global__ void fused_bilagrid_tv_adagrad_kernel(
+     using QTL = QuantizedTensorLog<QUANT_BITS, BLOCK_SIZE>;
+     [[maybe_unused]] float2 mm;
+     if constexpr (QUANT) {
+-        mm = quant_bounds[blockIdx.x];
++        mm = quant_bounds[block];
+         accum = inside ? QTL::decode_v(packed, idx, mm) : 0.0f;
+     } else {
+         accum = inside ? accum_f[idx] : 0.0f;
+     }
+ 
+-    accum += v * v;
+-    x -= lr * v / (sqrtf(accum) + eps);
++    accum += weight * v * v;
++    x -= lr * weight * v / (sqrtf(accum) + eps);
+     // Value writeback. fp32: direct store. VALUE_QUANT: block-reduce + encode.
+     if constexpr (VALUE_QUANT) {
+         float2 vmm = inside ? float2{x, x} : float2{1e30f, -1e30f};
+         vmm = _bg_block_reduce_minmax_f2<BLOCK_SIZE>(vmm);
+         if (inside) bilagrid_encode_q16(grids_q16, idx, x, vmm);
+-        if (threadIdx.x == 0) value_bounds[blockIdx.x] = vmm;
++        if (threadIdx.x == 0) value_bounds[block] = vmm;
+     } else {
+         if (inside) grids[idx] = x;
+     }
+@@ -490,8 +513,8 @@ __global__ void fused_bilagrid_tv_adagrad_kernel(
+         float log_v = inside ? QTL::forward_v(accum) : 0.0f;
+ 
+         // Block-reduce log-domain min/max for the new per-block bounds.
+-        cg::thread_block block = cg::this_thread_block();
+-        cg::thread_block_tile<WARP_SIZE> warp = cg::tiled_partition<WARP_SIZE>(block);
++        cg::thread_block group = cg::this_thread_block();
++        cg::thread_block_tile<WARP_SIZE> warp = cg::tiled_partition<WARP_SIZE>(group);
+         float2 lm = inside ? float2{log_v, log_v}
+                            : float2{1e30f, -1e30f};
+         lm.x = cg::reduce(warp, lm.x, cg::less<float>());
+@@ -526,7 +549,7 @@ __global__ void fused_bilagrid_tv_adagrad_kernel(
+         } else {
+             if (inside) QTL::encode_log(packed, idx, log_v, mm);
+         }
+-        if (threadIdx.x == 0) quant_bounds[blockIdx.x] = mm;
++        if (threadIdx.x == 0) quant_bounds[block] = mm;
+     } else {
+         if (inside) accum_f[idx] = accum;
+     }
+@@ -558,6 +581,24 @@ void fused_bilagrid_tv_adagrad(
+     int blocks = (int)((total_cells + BLOCK_SIZE - 1) / BLOCK_SIZE);
+     if (blocks == 0) return;
+ 
++    // SS_BILAGRID_TV_TURNS=1 updates every grid in every step.
++    static const int kTurns = [] {
++        const char* v = spirula::env("BILAGRID_TV_TURNS");
++        return v == nullptr ? 8 : std::max(1, std::atoi(v));
++    }();
++    const int64_t per_grid = (int64_t)C * L * H * W;
++    int turns = 1, first = 0;
++    if (kTurns > 1 && cam_indices != nullptr && per_grid % BLOCK_SIZE == 0 &&
++        N_grids >= 16 * std::max(C_batch, kTurns)) {
++        static std::map<const void*, int> next;     // by grid set
++        const int count = (N_grids + kTurns - 1) / kTurns;
++        int& at = next[grids != nullptr ? (const void*)grids : (const void*)grids_q16];
++        turns = kTurns;
++        first = at % N_grids;
++        at = (first + count) % N_grids;
++        blocks = (int)((C_batch + count) * (per_grid / BLOCK_SIZE));
++    }
++
+     #define LAUNCH(CC, QQ, BB, VQ) \
+         fused_bilagrid_tv_adagrad_kernel<BLOCK_SIZE, CC, QQ, BB, VQ> \
+             <<<blocks, BLOCK_SIZE, 0, stream>>>( \
+@@ -565,7 +606,7 @@ void fused_bilagrid_tv_adagrad(
+                 accum_f, packed, quant_bounds, \
+                 image_grad, cam_indices, \
+                 N_grids, C_batch, L, H, W, \
+-                lr, tv_weight, grad_scale)
++                lr, tv_weight, grad_scale, turns, first)
+     #define LAUNCH_C(CC, QQ, BB, VQ) \
+         do { switch (CC) { \
+             case 12: LAUNCH(12, QQ, BB, VQ); break; \
+diff --git a/src/kernels/loss/PerPixelLoss.cu b/src/kernels/loss/PerPixelLoss.cu
+index 0080bac4..2a1761e4 100644
+--- a/src/kernels/loss/PerPixelLoss.cu
++++ b/src/kernels/loss/PerPixelLoss.cu
+@@ -215,31 +215,43 @@ __global__ void per_pixel_losses_forward_kernel(
+         }
+     }
+ 
++    // Most of the losses are off and 0 everywhere: only those with a value in
++    // the warp are summed, and the block meets once for all of them.
+     auto block = cg::this_thread_block();
+     cg::thread_block_tile<WARP_SIZE> warp = cg::tiled_partition<WARP_SIZE>(block);
+-    uint warp_idx = block.thread_rank() / WARP_SIZE;
+-
+-    __shared__ float atomic_reduce[WARP_SIZE];
++    const uint warp_idx = block.thread_rank() / WARP_SIZE, lane = warp.thread_rank();
++    constexpr uint kLosses = (uint)RawLossIndex::length;
++    static_assert(kLosses <= 32);
++    __shared__ float sums[kLosses][WARP_SIZE];
+ 
+     if (camera_indices != nullptr)
+         batch_idx = camera_indices[batch_idx];
+-    for (uint i = 0; i < (uint)RawLossIndex::length; i++) {
+-        float loss = inside ? losses[i] : 0.0f;
+-        loss = isfinite(loss) ? loss : 0.0f;
+-        float loss_reduced = cg::reduce(warp, loss, cg::plus<float>());
+-        if (warp.thread_rank() == 0)
+-            atomic_reduce[warp_idx] = loss_reduced;
+-        __syncthreads();
+-        loss = (warp_idx == 0) ? atomic_reduce[warp.thread_rank()] : 0.0f;
+-        if (__ballot_sync(~0u, loss != 0.0f) == 0)
+-            continue;
+-        loss_reduced = cg::reduce(warp, loss, cg::plus<float>());
+-        if (block.thread_rank() == 0 && loss_reduced != 0.0f && isfinite(loss_reduced)) {
++    uint32_t live = 0u;
++    #pragma unroll
++    for (uint i = 0; i < kLosses; i++) {
++        const float loss = inside && isfinite(losses[i]) ? losses[i] : 0.0f;
++        losses[i] = loss;
++        live |= (uint32_t)(loss != 0.0f) << i;
++    }
++    live = __reduce_or_sync(~0u, live);
++    #pragma unroll
++    for (uint i = 0; i < kLosses; i++) {
++        const float sum = live >> i & 1u ? cg::reduce(warp, losses[i], cg::plus<float>()) : 0.0f;
++        if (lane == 0) sums[i][warp_idx] = sum;
++    }
++    __syncthreads();
++    if (warp_idx != 0) return;
++    const uint warps = block.num_threads() / WARP_SIZE;
++    for (uint i = 0; i < kLosses; i++) {
++        float sum = lane < warps ? sums[i][lane] : 0.0f;
++        if (!__any_sync(~0u, sum != 0.0f)) continue;
++        sum = cg::reduce(warp, sum, cg::plus<float>());
++        if (lane == 0 && sum != 0.0f && isfinite(sum)) {
+             int which = atomicAddWhich((RawLossIndex)i);
+             if (which == 0 || which == 2)
+-                atomicAdd(out_losses + i, loss_reduced);
++                atomicAdd(out_losses + i, sum);
+             if (which == 1 || which == 2)
+-                atomicAdd(out_losses + (batch_idx+1)*(size_t)RawLossIndex::length + i, loss_reduced);
++                atomicAdd(out_losses + (batch_idx+1)*(size_t)RawLossIndex::length + i, sum);
+         }
+     }
+ }
+-- 
+2.56.1
+

@@ -1,0 +1,204 @@
+From 51dc121eaf8c829ab208aef2d183c940ea939cfd Mon Sep 17 00:00:00 2001
+From: kennyfs <kennyfs>
+Date: Sun, 27 Dec 2026 15:11:25 +0800
+Subject: [PATCH 13/25] Raster writes the float16 render the appearance chain
+ reads; its output is kept for the grid's backward
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_015ExfGHjGhu7wK416K5kQ1u
+---
+ src/core/RasterTarget.h                         | 13 +++++++++++++
+ src/engine/EngineAppearance.cpp                 | 17 ++++++++++++++---
+ src/engine/EngineForward.cpp                    |  8 ++++++++
+ src/engine/EngineInternal.h                     |  2 ++
+ src/engine/EngineTrainStep.cpp                  |  8 +++++++-
+ .../raster/RasterizationEval3DFwd_kernel.cuh    |  6 +++++-
+ src/kernels/raster/RasterizationRows_kernel.cuh | 10 ++++++++--
+ 7 files changed, 57 insertions(+), 7 deletions(-)
+ create mode 100644 src/core/RasterTarget.h
+
+diff --git a/src/core/RasterTarget.h b/src/core/RasterTarget.h
+new file mode 100644
+index 00000000..9ec68b0d
+--- /dev/null
++++ b/src/core/RasterTarget.h
+@@ -0,0 +1,13 @@
++#pragma once
++
++// Where a training forward wants its colour as float16, the copy the
++// appearance chain and its backward read. A rasterizer that can write it does
++// so instead of the float32 image and sets `written`; the others ignore it.
++struct RasterRgb16 {
++    void* target = nullptr;
++    bool  written = false;
++};
++inline RasterRgb16& raster_rgb16() {
++    static RasterRgb16 r;
++    return r;
++}
+diff --git a/src/engine/EngineAppearance.cpp b/src/engine/EngineAppearance.cpp
+index ab958a1a..f08ea9e6 100644
+--- a/src/engine/EngineAppearance.cpp
++++ b/src/engine/EngineAppearance.cpp
+@@ -9,6 +9,7 @@
+ #include "engine/EngineState.h"
+ 
+ #include "core/Env.h"
++#include "core/RasterTarget.h"
+ #include "kernels/pixelwise/PixelWise.cuh"
+ 
+ 
+@@ -41,6 +42,12 @@ static DeviceTensor3D<float3> _arena_image(const char* key, PoolPhase phase,
+     return DeviceTensor3D<float3>(TorchTensorView((uint64_t)p, 4, {C, H, W, 3}));
+ }
+ 
++bool _engine_appearance_takes_half(bool ppisp_in_chain) {
++    return engine().fwd.image_fmt == PixelFormat::F16 && _appearance_fusion_on() &&
++           engine().appearance.allow &&
++           (engine().color_space.splat_enabled || (ppisp_in_chain && engine().ppisp.enabled));
++}
++
+ bool _engine_appearance_forward(AppearancePpisp ppisp) {
+     StepTimingScope timing(StepPart::Appearance, StepScale::Pixels);
+     auto& a = engine().appearance;
+@@ -92,9 +99,13 @@ bool _engine_appearance_forward(AppearancePpisp ppisp) {
+     if (half)
+         fwd.raw_rgb16 = _engine_image(PoolSlot::EngAppearanceRaw16, C, H, W,
+                                       PixelFormat::F16);
+-    appearance_chain_forward(p, _engine_image_view(rgb, fwd.rgb_fmt), fwd.render_Ts,
+-                             _engine_image_view(post, fwd.image_fmt),
+-                             _engine_image_view(fwd.raw_rgb16, PixelFormat::F16));
++    const bool written = half && raster_rgb16().written;
++    appearance_chain_forward(p,
++                             written ? _engine_image_view(fwd.raw_rgb16, PixelFormat::F16)
++                                     : _engine_image_view(rgb, fwd.rgb_fmt),
++                             fwd.render_Ts, _engine_image_view(post, fwd.image_fmt),
++                             written ? _tv_null()
++                                     : _engine_image_view(fwd.raw_rgb16, PixelFormat::F16));
+     rgb = post;
+     fwd.rgb_fmt = fwd.image_fmt;
+     a.params = p;
+diff --git a/src/engine/EngineForward.cpp b/src/engine/EngineForward.cpp
+index f72ddaf5..91216188 100644
+--- a/src/engine/EngineForward.cpp
++++ b/src/engine/EngineForward.cpp
+@@ -7,6 +7,7 @@
+ #include "engine/EngineState.h"
+ 
+ #include "core/Env.h"
++#include "core/RasterTarget.h"
+ 
+ #include <algorithm>
+ #include <cmath>
+@@ -563,6 +564,7 @@ void forward_3dgs(
+     }
+ 
+     // --- Rasterization forward ---
++    raster_rgb16() = RasterRgb16();
+     RenderOutput::TensorTuple renders;
+     RenderOutput::TensorTuple distortions;
+     DeviceTensor3D<float> render_Ts;
+@@ -583,6 +585,12 @@ void forward_3dgs(
+             engine().fwd.kernel_cut);
+         renders = r; render_Ts = rTs;
+     } else if (primitive == "3dgs") {
++        // The chain below is not empty in these cases, so it takes float16.
++        if (dist_type == DistortionType::None &&
++            _engine_appearance_takes_half(ppisp_in_forward || ppisp_after_encode))
++            raster_rgb16().target = _engine_image(
++                PoolSlot::EngAppearanceRaw16, engine().camera.num, engine().camera.height,
++                engine().camera.width, PixelFormat::F16).data_ptr();
+         auto [r, rTs, lids, dist, med] = rasterize_to_pixels_3dgs_fwd(
+             engine().cur_num_splats,
+             in_splats, engine().fwd.splats_s, engine().fwd.gaussian_ids,
+diff --git a/src/engine/EngineInternal.h b/src/engine/EngineInternal.h
+index 666e632e..5a0e7405 100644
+--- a/src/engine/EngineInternal.h
++++ b/src/engine/EngineInternal.h
+@@ -225,6 +225,8 @@ void _ensure_bg_skybox_optim_state();
+ // forward_3dgs; engine().appearance says whether this step's forward took it.
+ // The forward returns false when the per-stage kernels are to run instead.
+ bool _engine_appearance_forward(AppearancePpisp ppisp);
++// The coming forward reads the render as float16 only, whatever the background.
++bool _engine_appearance_takes_half(bool ppisp_in_chain);
+ void _engine_appearance_backward(TorchTensorView v_render_rgb,
+                                  TorchTensorView v_render_Ts,
+                                  float overexposure_reg_weight);
+diff --git a/src/engine/EngineTrainStep.cpp b/src/engine/EngineTrainStep.cpp
+index 898c815d..61244e8d 100644
+--- a/src/engine/EngineTrainStep.cpp
++++ b/src/engine/EngineTrainStep.cpp
+@@ -116,8 +116,14 @@ StepRender _engine_arm_step_forward(const EngineStepConfig& cfg,
+     engine().fwd.image_fmt_pending =
+         cfg.optim.image_bits == 16 && engine().appearance.allow
+             ? PixelFormat::F16 : PixelFormat::F32;
++    // SS_APPEARANCE_REPLAY=1 gives up the chain's output after the loss and
++    // computes it again for the grid's backward: 6 bytes a pixel for a pass.
++    static const bool replay = [] {
++        const char* v = spirula::env("APPEARANCE_REPLAY");
++        return v && v[0] == '1';
++    }();
+     engine().appearance.transient_pending =
+-        image_stages && engine().fwd.image_fmt_pending == PixelFormat::F16 &&
++        replay && image_stages && engine().fwd.image_fmt_pending == PixelFormat::F16 &&
+         engine().bilagrid_rgb.enabled;
+     engine().background.match_luma_pending = cfg.background.match_luminance;
+     return render;
+diff --git a/src/kernels/raster/RasterizationEval3DFwd_kernel.cuh b/src/kernels/raster/RasterizationEval3DFwd_kernel.cuh
+index b687f0a6..8c75b76f 100644
+--- a/src/kernels/raster/RasterizationEval3DFwd_kernel.cuh
++++ b/src/kernels/raster/RasterizationEval3DFwd_kernel.cuh
+@@ -29,6 +29,7 @@ namespace SlangProjectionUtils {
+ #include "core/CameraDistortion.cuh"
+ 
+ #include <core/Common.cuh>
++#include "core/RasterTarget.h"
+ #include "core/AabbQuant.cuh"
+ 
+ #include "primitives/Primitive.cuh"
+@@ -395,10 +396,13 @@ void rasterize_to_pixels_fwd_kernel_wrapper(
+                                 RasterRows::words(n_isects, tiles, macro_log2) * 4, stream);
+                 raster_rows_kernel<SplatPrimitive><<<(n_isects + 255) / 256, 256, 0, stream>>>(
+                     n_isects, splat_sbuffer, flatten_ids, keep.rows, kernel_cut);
++                RasterRgb16& half = raster_rgb16();
+                 raster_rows_fwd_kernel<><<<grid, 32, 0, stream>>>(
+                     I, n_isects, keep.rows, keep.used, image_width, image_height,
+                     tile_width, tile_height, macro_log2, tile_offsets,
+-                    render_colors.rgbs, render_Ts, last_ids, kernel_cut, RasterRows::stop());
++                    render_colors.rgbs, (__half*)half.target, render_Ts, last_ids, kernel_cut,
++                    RasterRows::stop());
++                half.written = half.target != nullptr;
+                 keep.list = flatten_ids;
+                 keep.n = n_isects;
+                 keep.macro_log2 = macro_log2;
+diff --git a/src/kernels/raster/RasterizationRows_kernel.cuh b/src/kernels/raster/RasterizationRows_kernel.cuh
+index be74e962..98e0f901 100644
+--- a/src/kernels/raster/RasterizationRows_kernel.cuh
++++ b/src/kernels/raster/RasterizationRows_kernel.cuh
+@@ -129,7 +129,7 @@ __global__ void __launch_bounds__(32) raster_rows_fwd_kernel(
+     const uint32_t image_width, const uint32_t image_height,
+     const uint32_t tile_width, const uint32_t tile_height, const int macro_log2,
+     const int32_t* __restrict__ tile_offsets,
+-    float3* __restrict__ render_rgb, float* __restrict__ render_Ts,
++    float3* __restrict__ render_rgb, __half* __restrict__ render_rgb16, float* __restrict__ render_Ts,
+     int32_t* __restrict__ last_ids, const float kernel_cut, const float stop
+ ) {
+     constexpr int kB = 8;
+@@ -237,7 +237,13 @@ __global__ void __launch_bounds__(32) raster_rows_fwd_kernel(
+     for (int h = 0; h < 2; ++h) {
+         if (x >= image_width || y + 4 * h >= image_height) continue;
+         const size_t p = base + (size_t)(y + 4 * h) * image_width + x;
+-        render_rgb[p] = C[h];
++        if (render_rgb16) {
++            render_rgb16[3 * p] = __float2half(C[h].x);
++            render_rgb16[3 * p + 1] = __float2half(C[h].y);
++            render_rgb16[3 * p + 2] = __float2half(C[h].z);
++        } else {
++            render_rgb[p] = C[h];
++        }
+         render_Ts[p] = T[h];
+         last_ids[p] = last[h];
+     }
+-- 
+2.56.1
+

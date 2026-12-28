@@ -1,0 +1,28 @@
+From e1dbe967dccceff8baf72e619f7914da2c76e13f Mon Sep 17 00:00:00 2001
+From: kennyfs <kennyfs>
+Date: Sun, 27 Dec 2026 15:25:30 +0800
+Subject: [PATCH 14/25] SSIM strips 128 threads wide: 108 of them make output
+ instead of 44 of 64
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_015ExfGHjGhu7wK416K5kQ1u
+---
+ src/kernels/loss/FusedSSIMStrip.cuh | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/src/kernels/loss/FusedSSIMStrip.cuh b/src/kernels/loss/FusedSSIMStrip.cuh
+index 423584b1..453328c6 100644
+--- a/src/kernels/loss/FusedSSIMStrip.cuh
++++ b/src/kernels/loss/FusedSSIMStrip.cuh
+@@ -48,7 +48,7 @@ struct BlurTaps {
+ 
+ // Threads per block = columns with a window; HALO of them each side only feed
+ // their neighbours' gradients.
+-#define SB_S 64
++#define SB_S 128
+ #define SB_T (SB_S - 2 * HALO)
+ #define SB_L (SB_S + 2 * HALO)
+ 
+-- 
+2.56.1
+

@@ -1,0 +1,145 @@
+From 6f3f4a1ae3dec50f5c6fb5542577e96cbfdaa544 Mon Sep 17 00:00:00 2001
+From: kennyfs <kennyfs>
+Date: Sun, 27 Dec 2026 13:18:55 +0800
+Subject: [PATCH 03/25] SSIM strips: loads a row ahead, the mask as bits
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_015ExfGHjGhu7wK416K5kQ1u
+---
+ src/kernels/loss/FusedSSIMStrip.cuh | 87 +++++++++++++++++++----------
+ 1 file changed, 59 insertions(+), 28 deletions(-)
+
+diff --git a/src/kernels/loss/FusedSSIMStrip.cuh b/src/kernels/loss/FusedSSIMStrip.cuh
+index dbda2892..3829ec97 100644
+--- a/src/kernels/loss/FusedSSIMStrip.cuh
++++ b/src/kernels/loss/FusedSSIMStrip.cuh
+@@ -66,6 +66,7 @@ __global__ void __launch_bounds__(SB_S) _ssim_bt_strip_kernel(
+     img1.f = (PixelFormat)kF1;
+     img2.f = (PixelFormat)kF2;
+     __shared__ float rx[SB_L], ry[SB_L], rb[SB_L];
++    __shared__ uint8_t rm[SB_L];
+     __shared__ float ra[6][SB_S];
+     const int t = threadIdx.x;
+     const int b = blockIdx.z / 3, ci = blockIdx.z % 3;
+@@ -83,28 +84,63 @@ __global__ void __launch_bounds__(SB_S) _ssim_bt_strip_kernel(
+     fm.reset();
+     fa.reset();
+     float val = 0.0f;
++    // Loads run a row ahead of their use, all of a row's at once: with this
++    // many registers few blocks share an SM, and a wait is a wait for all.
++    struct Pixel { float x, y, z; bool keep; };
++    auto fetch = [&](int gy, int l) {
++        const int gx = sx0 + l - 2 * HALO;
++        Pixel p = {0.0f, 0.0f, 0.0f, false};
++        if (l < SB_L && (unsigned)gy < (unsigned)H && (unsigned)gx < (unsigned)W) {
++            const size_t o = (base + (size_t)gy * W + gx) * 3 + ci;
++            p.keep = get_pix_value(masks, b, gy, gx, B_mask, H_mask, W_mask, H, W);
++            p.x = pixel_load1(img1.p, img1.f, o);
++            p.y = pixel_load1(img2.p, img2.f, o);
++            p.z = blurred[o];
++        }
++        return p;
++    };
++    struct Back { float x, y, z, n; };
++    auto fetch_out = [&](int py) {   // this column's own pixel, for its gradient
++        Back p = {0.0f, 0.0f, 0.0f, 1.0f};
++        if (is_out && dL_dimg1 != nullptr && py >= sy0 && py < sy0 + rows) {
++            const size_t pix = base + (size_t)py * W + cx, o = pix * 3 + ci;
++            p.x = pixel_load1(img1.p, img1.f, o);
++            p.y = pixel_load1(img2.p, img2.f, o);
++            p.z = blurred[o];
++            p.n = norm[pix];
++        }
++        return p;
++    };
++    const auto coverage = [&](int cy) {
++        return mask_w != nullptr && cx_in && (unsigned)cy < (unsigned)H
++            ? mask_w[base + (size_t)cy * W + cx] : 1.0f;
++    };
++    Pixel ahead0 = fetch(sy0 - 2 * HALO, t), ahead1 = fetch(sy0 - 2 * HALO, t + SB_S);
++    Back back_ahead = fetch_out(sy0 - 4 * HALO);
++    float cover_ahead = coverage(sy0 - 3 * HALO);
++    uint32_t kept = 0;   // this column's mask, bit k the row k rows up
+ 
+     for (int r = -2 * HALO; r < rows + 2 * HALO; ++r) {
+         const int gy = sy0 + r;
+-        const bool row_in = (unsigned)gy < (unsigned)H;
+-        #pragma unroll
+-        for (int j = 0; j < 2; ++j) {
+-            const int l = t + j * SB_S;
+-            if (l >= SB_L) break;
+-            const int gx = sx0 + l - 2 * HALO;
+-            float X = 0.0f, Y = 0.0f, Z = 0.0f;
+-            if (row_in && (unsigned)gx < (unsigned)W &&
+-                get_pix_value(masks, b, gy, gx, B_mask, H_mask, W_mask, H, W)) {
+-                const size_t o = (base + (size_t)gy * W + gx) * 3 + ci;
+-                X = pixel_load1(img1.p, img1.f, o);
+-                Y = pixel_load1(img2.p, img2.f, o);
+-                Z = blurred[o];
+-            }
+-            rx[l] = X;
+-            ry[l] = Y;
+-            rb[l] = Z;
++        const Pixel p0 = ahead0, p1 = ahead1;
++        const Back own = back_ahead;
++        const float cover = cover_ahead;
++        ahead0 = fetch(gy + 1, t);
++        ahead1 = fetch(gy + 1, t + SB_S);
++        back_ahead = fetch_out(gy + 1 - 2 * HALO);
++        cover_ahead = coverage(gy + 1 - HALO);
++        rx[t] = p0.keep ? p0.x : 0.0f;
++        ry[t] = p0.keep ? p0.y : 0.0f;
++        rb[t] = p0.keep ? p0.z : 0.0f;
++        rm[t] = p0.keep;
++        if (t + SB_S < SB_L) {
++            rx[t + SB_S] = p1.keep ? p1.x : 0.0f;
++            ry[t + SB_S] = p1.keep ? p1.y : 0.0f;
++            rb[t + SB_S] = p1.keep ? p1.z : 0.0f;
++            rm[t + SB_S] = p1.keep;
+         }
+         __syncthreads();
++        kept = kept << 1 | rm[t + HALO];
+         float m[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+         #pragma unroll
+         for (int d = -HALO; d <= HALO; ++d) {
+@@ -125,7 +161,7 @@ __global__ void __launch_bounds__(SB_S) _ssim_bt_strip_kernel(
+         const int cy = gy - HALO;                     // the row the sums are centred on
+         if (r >= 0 && cx_in && (unsigned)cy < (unsigned)H) {
+             const size_t c = base + (size_t)cy * W + cx;
+-            const float inv = mask_w != nullptr ? 1.0f / fmaxf(mask_w[c], 1e-6f) : 1.0f;
++            const float inv = 1.0f / fmaxf(cover, 1e-6f);
+             const float mx = m[0] * inv, my = m[3] * inv, mb = m[5] * inv;
+             const float syy = m[4] * inv - my * my;
+             const float sxx = m[1] * inv - mx * mx, sxy = m[2] * inv - mx * my;
+@@ -137,7 +173,7 @@ __global__ void __launch_bounds__(SB_S) _ssim_bt_strip_kernel(
+             const float e0 = __expf(BT_TEMP * (S0 - top)), e1 = __expf(BT_TEMP * (S1 - top));
+             const float w0 = e0 / (e0 + e1), w1 = 1.0f - w0;
+             const float Sv = top + (__logf(e0 + e1) - 0.69314718f) / BT_TEMP;
+-            const bool cmask = get_pix_value(masks, b, cy, cx, B_mask, H_mask, W_mask, H, W);
++            const bool cmask = kept >> HALO & 1u;
+             if (is_out && r >= HALO && r < rows + HALO) {
+                 if (lm_out != nullptr) {
+                     float lm = Sv;
+@@ -178,15 +214,10 @@ __global__ void __launch_bounds__(SB_S) _ssim_bt_strip_kernel(
+         fa.push(a, w);
+         if (r < 2 * HALO) continue;
+         const int py = gy - 2 * HALO;
+-        const size_t pix = base + (size_t)py * W + cx, o = pix * 3 + ci;
+-        if (get_pix_value(masks, b, py, cx, B_mask, H_mask, W_mask, H, W)) {
+-            const float X = pixel_load1(img1.p, img1.f, o);
+-            const float Y = pixel_load1(img2.p, img2.f, o);
+-            dL_dimg1[o] += a[0] + 2.0f * X * a[1] + Y * a[2];
+-            g_blur[o] = (a[3] + 2.0f * blurred[o] * a[4] + Y * a[5]) / norm[pix];
+-        } else {
+-            g_blur[o] = 0.0f;
+-        }
++        const size_t o = (base + (size_t)py * W + cx) * 3 + ci;
++        const bool keep = kept >> (2 * HALO) & 1u;
++        if (keep) dL_dimg1[o] += a[0] + 2.0f * own.x * a[1] + own.y * a[2];
++        g_blur[o] = keep ? (a[3] + 2.0f * own.z * a[4] + own.y * a[5]) / own.n : 0.0f;
+     }
+     if (out_val != nullptr) atomicAddFVec<SB_S>(out_val, val / (3.0f * B * H * W));
+ }
+-- 
+2.56.1
+

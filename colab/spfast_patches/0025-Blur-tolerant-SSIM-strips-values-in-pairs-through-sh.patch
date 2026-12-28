@@ -1,0 +1,89 @@
+From fda9827abb2299e7815ff6425cc8c281a18a67e6 Mon Sep 17 00:00:00 2001
+From: kennyfs <kennyfs>
+Date: Sun, 27 Dec 2026 18:23:58 +0800
+Subject: [PATCH 25/25] Blur-tolerant SSIM strips: values in pairs through
+ shared memory
+
+The horizontal sums waited for the memory pipe's instruction rate, not its
+bytes: 2.26 -> 1.92 ms under the profiler's clocks.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_015ExfGHjGhu7wK416K5kQ1u
+---
+ src/kernels/loss/FusedSSIMStrip.cuh | 31 ++++++++++++++++++-----------
+ 1 file changed, 19 insertions(+), 12 deletions(-)
+
+diff --git a/src/kernels/loss/FusedSSIMStrip.cuh b/src/kernels/loss/FusedSSIMStrip.cuh
+index ac9ade87..4e09d395 100644
+--- a/src/kernels/loss/FusedSSIMStrip.cuh
++++ b/src/kernels/loss/FusedSSIMStrip.cuh
+@@ -68,9 +68,11 @@ __global__ void __launch_bounds__(SB_S) _ssim_bt_strip_kernel(
+ ) {
+     img1.f = (PixelFormat)kF1;
+     img2.f = (PixelFormat)kF2;
+-    __shared__ float rx[SB_L], ry[SB_L], rb[SB_L];
++    // Pairs: a 64-bit load is one instruction of the pipe that limits this.
++    __shared__ __align__(8) float2 rxy[SB_L];
++    __shared__ float rb[SB_L];
+     __shared__ uint8_t rm[SB_L];
+-    __shared__ float ra[6][SB_S];
++    __shared__ __align__(8) float2 ra[3][SB_S];
+     const int t = threadIdx.x;
+     const int b = blockIdx.z, ci = blockIdx.x % 3;
+     const int sx0 = blockIdx.x / 3 * SB_T, sy0 = blockIdx.y * seg;
+@@ -135,13 +137,12 @@ __global__ void __launch_bounds__(SB_S) _ssim_bt_strip_kernel(
+         back_ahead = fetch_out(gy + 1 - 2 * HALO);
+         cover_ahead = coverage(gy + 1 - HALO);
+         const bool k0 = p0.keep & 1u, k1 = p1.keep & 1u;
+-        rx[t] = k0 ? pixel_value1(p0.x, img1.f) : 0.0f;
+-        ry[t] = k0 ? pixel_value1(p0.y, img2.f) : 0.0f;
++        rxy[t] = {k0 ? pixel_value1(p0.x, img1.f) : 0.0f, k0 ? pixel_value1(p0.y, img2.f) : 0.0f};
+         rb[t] = k0 ? p0.z : 0.0f;
+         rm[t] = k0;
+         if (t + SB_S < SB_L) {
+-            rx[t + SB_S] = k1 ? pixel_value1(p1.x, img1.f) : 0.0f;
+-            ry[t + SB_S] = k1 ? pixel_value1(p1.y, img2.f) : 0.0f;
++            rxy[t + SB_S] = {k1 ? pixel_value1(p1.x, img1.f) : 0.0f,
++                             k1 ? pixel_value1(p1.y, img2.f) : 0.0f};
+             rb[t + SB_S] = k1 ? p1.z : 0.0f;
+             rm[t + SB_S] = k1;
+         }
+@@ -151,7 +152,8 @@ __global__ void __launch_bounds__(SB_S) _ssim_bt_strip_kernel(
+         #pragma unroll
+         for (int d = -HALO; d <= HALO; ++d) {
+             const float g = w(d < 0 ? -d : d);
+-            const float X = rx[t + HALO + d], Y = ry[t + HALO + d], Z = rb[t + HALO + d];
++            const float2 XY = rxy[t + HALO + d];
++            const float X = XY.x, Y = XY.y, Z = rb[t + HALO + d];
+             const float gX = g * X, gY = g * Y, gZ = g * Z;
+             m[0] += gX;
+             m[1] += gX * X;
+@@ -207,15 +209,20 @@ __global__ void __launch_bounds__(SB_S) _ssim_bt_strip_kernel(
+             }
+         }
+         #pragma unroll
+-        for (int k = 0; k < 6; ++k) ra[k][t] = a[k];
++        for (int k = 0; k < 3; ++k) ra[k][t] = {a[2 * k], a[2 * k + 1]};
+         __syncthreads();
+         if (r < 0 || !is_out || dL_dimg1 == nullptr) continue;
+         #pragma unroll
+-        for (int k = 0; k < 6; ++k) {
+-            float s = 0.0f;
++        for (int k = 0; k < 3; ++k) {
++            float2 s = {0.0f, 0.0f};
+             #pragma unroll
+-            for (int d = -HALO; d <= HALO; ++d) s += w(d < 0 ? -d : d) * ra[k][t + d];
+-            a[k] = s;
++            for (int d = -HALO; d <= HALO; ++d) {
++                const float2 v = ra[k][t + d];
++                s.x += w(d < 0 ? -d : d) * v.x;
++                s.y += w(d < 0 ? -d : d) * v.y;
++            }
++            a[2 * k] = s.x;
++            a[2 * k + 1] = s.y;
+         }
+         fa.push(a, w);
+         if (r < 2 * HALO) continue;
+-- 
+2.56.1
+

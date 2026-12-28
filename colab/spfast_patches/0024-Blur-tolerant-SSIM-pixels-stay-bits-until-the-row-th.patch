@@ -1,0 +1,176 @@
+From e6832fa615352a680cf33cf8b0f64bc906b6df18 Mon Sep 17 00:00:00 2001
+From: kennyfs <kennyfs>
+Date: Sun, 27 Dec 2026 18:19:28 +0800
+Subject: [PATCH 24/25] Blur-tolerant SSIM: pixels stay bits until the row that
+ uses them
+
+The strips load a row ahead, but the conversion right behind each load waited
+for it all the same: 38% of the stalls. 3.18 -> 2.26 ms under the profiler's
+clocks, 2.35 -> 2.04 at the L4's own.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_015ExfGHjGhu7wK416K5kQ1u
+---
+ src/core/PixelFormat.h              | 16 +++++++++++
+ src/kernels/loss/FusedSSIM.cu       | 18 +++++++++---
+ src/kernels/loss/FusedSSIMStrip.cuh | 44 ++++++++++++++++-------------
+ 3 files changed, 54 insertions(+), 24 deletions(-)
+
+diff --git a/src/core/PixelFormat.h b/src/core/PixelFormat.h
+index 1d60cd75..546dc50e 100644
+--- a/src/core/PixelFormat.h
++++ b/src/core/PixelFormat.h
+@@ -40,6 +40,22 @@ __device__ __forceinline__ float pixel_load1(const void* p, PixelFormat f, size_
+     return ((const float*)p)[i];
+ }
+ 
++// The same in two halves: the element's bits, and their value. A conversion
++// right behind its load waits for it, however early the load was issued.
++__device__ __forceinline__ uint32_t pixel_bits1(const void* p, PixelFormat f, size_t i) {
++    if (f == PixelFormat::U8) return ((const uint8_t*)p)[i];
++    if (f == PixelFormat::F16) return ((const uint16_t*)p)[i];
++    return ((const uint32_t*)p)[i];
++}
++__device__ __forceinline__ float pixel_value1(uint32_t bits, PixelFormat f) {
++    if (f == PixelFormat::U8) return (float)bits / 255.0f;
++    if (f == PixelFormat::F16) {
++        const uint16_t h = (uint16_t)bits;
++        return __half2float(*reinterpret_cast<const __half*>(&h));
++    }
++    return __uint_as_float(bits);
++}
++
+ __device__ __forceinline__ float3 pixel_load3(const void* p, PixelFormat f, size_t pix) {
+     if (f == PixelFormat::F32) return ((const float3*)p)[pix];
+     return make_float3(pixel_load1(p, f, 3 * pix), pixel_load1(p, f, 3 * pix + 1),
+diff --git a/src/kernels/loss/FusedSSIM.cu b/src/kernels/loss/FusedSSIM.cu
+index 59736c48..50f2e9c9 100644
+--- a/src/kernels/loss/FusedSSIM.cu
++++ b/src/kernels/loss/FusedSSIM.cu
+@@ -105,18 +105,20 @@ __device__ __forceinline__ float get_pix_value(
+ // A mask is stored at the size of the file it came from, which is not the
+ // render's whenever the run is downscaled, so it is nearest-sampled exactly as
+ // core/Interpolation.cuh's nearest_sample_b. Out-of-image taps read unmasked.
+-__device__ __forceinline__ bool get_pix_value(
++// The byte holding it in bit 0; the test waits for the load, so callers that
++// load ahead keep the byte.
++__device__ __forceinline__ uint32_t get_pix_bits(
+     const uint8_t* img,
+     int b, int y, int x,
+     int B_mask, int H_mask, int W_mask,
+     int H, int W
+ ) {
+     if (img == nullptr)
+-        return true;  // not masked
++        return 1u;  // not masked
+     if ((unsigned)b >= (unsigned)B_mask ||
+         (unsigned)x >= (unsigned)W ||
+         (unsigned)y >= (unsigned)H) {
+-        return true;  // to not mess up metrics
++        return 1u;  // to not mess up metrics
+     }
+     int xs = x, ys = y;
+     if (W_mask != W || H_mask != H) {
+@@ -125,7 +127,15 @@ __device__ __forceinline__ bool get_pix_value(
+         xs = max(0, min(W_mask - 1, (int)floorf(u + 0.5f)));
+         ys = max(0, min(H_mask - 1, (int)floorf(v + 0.5f)));
+     }
+-    return (img[b * H_mask * W_mask + ys * W_mask + xs] & 1) != 0;
++    return img[b * H_mask * W_mask + ys * W_mask + xs];
++}
++__device__ __forceinline__ bool get_pix_value(
++    const uint8_t* img,
++    int b, int y, int x,
++    int B_mask, int H_mask, int W_mask,
++    int H, int W
++) {
++    return get_pix_bits(img, b, y, x, B_mask, H_mask, W_mask, H, W) & 1u;
+ }
+ 
+ // An image the memory-efficient kernel reads, in the form it is stored in.
+diff --git a/src/kernels/loss/FusedSSIMStrip.cuh b/src/kernels/loss/FusedSSIMStrip.cuh
+index 02c0c178..ac9ade87 100644
+--- a/src/kernels/loss/FusedSSIMStrip.cuh
++++ b/src/kernels/loss/FusedSSIMStrip.cuh
+@@ -88,29 +88,31 @@ __global__ void __launch_bounds__(SB_S) _ssim_bt_strip_kernel(
+     fa.reset();
+     float val = 0.0f;
+     // Loads run a row ahead of their use, all of a row's at once: with this
+-    // many registers few blocks share an SM, and a wait is a wait for all.
+-    struct Pixel { float x, y, z; bool keep; };
++    // many registers few blocks share an SM, and a wait is a wait for all. They
++    // stay the bits they are in memory until then: converting is a use.
++    struct Pixel { uint32_t x, y; float z; uint32_t keep; };
+     auto fetch = [&](int gy, int l) {
+         const int gx = sx0 + l - 2 * HALO;
+-        Pixel p = {0.0f, 0.0f, 0.0f, false};
++        Pixel p = {0u, 0u, 0.0f, 0u};
+         if (l < SB_L && (unsigned)gy < (unsigned)H && (unsigned)gx < (unsigned)W) {
+             const size_t o = (base + (size_t)gy * W + gx) * 3 + ci;
+-            p.keep = get_pix_value(masks, b, gy, gx, B_mask, H_mask, W_mask, H, W);
+-            p.x = pixel_load1(img1.p, img1.f, o);
+-            p.y = pixel_load1(img2.p, img2.f, o);
++            p.keep = get_pix_bits(masks, b, gy, gx, B_mask, H_mask, W_mask, H, W);
++            p.x = pixel_bits1(img1.p, img1.f, o);
++            p.y = pixel_bits1(img2.p, img2.f, o);
+             p.z = blurred[o];
+         }
+         return p;
+     };
+-    struct Back { float x, y, z, n; };
++    struct Back { uint32_t x, y; float z, n, d; };
+     auto fetch_out = [&](int py) {   // this column's own pixel, for its gradient
+-        Back p = {0.0f, 0.0f, 0.0f, 1.0f};
++        Back p = {0u, 0u, 0.0f, 1.0f, 0.0f};
+         if (is_out && dL_dimg1 != nullptr && py >= sy0 && py < sy0 + rows) {
+             const size_t pix = base + (size_t)py * W + cx, o = pix * 3 + ci;
+-            p.x = pixel_load1(img1.p, img1.f, o);
+-            p.y = pixel_load1(img2.p, img2.f, o);
++            p.x = pixel_bits1(img1.p, img1.f, o);
++            p.y = pixel_bits1(img2.p, img2.f, o);
+             p.z = blurred[o];
+             p.n = norm[pix];
++            p.d = dL_dimg1[o];      // no other thread writes this element
+         }
+         return p;
+     };
+@@ -132,15 +134,16 @@ __global__ void __launch_bounds__(SB_S) _ssim_bt_strip_kernel(
+         ahead1 = fetch(gy + 1, t + SB_S);
+         back_ahead = fetch_out(gy + 1 - 2 * HALO);
+         cover_ahead = coverage(gy + 1 - HALO);
+-        rx[t] = p0.keep ? p0.x : 0.0f;
+-        ry[t] = p0.keep ? p0.y : 0.0f;
+-        rb[t] = p0.keep ? p0.z : 0.0f;
+-        rm[t] = p0.keep;
++        const bool k0 = p0.keep & 1u, k1 = p1.keep & 1u;
++        rx[t] = k0 ? pixel_value1(p0.x, img1.f) : 0.0f;
++        ry[t] = k0 ? pixel_value1(p0.y, img2.f) : 0.0f;
++        rb[t] = k0 ? p0.z : 0.0f;
++        rm[t] = k0;
+         if (t + SB_S < SB_L) {
+-            rx[t + SB_S] = p1.keep ? p1.x : 0.0f;
+-            ry[t + SB_S] = p1.keep ? p1.y : 0.0f;
+-            rb[t + SB_S] = p1.keep ? p1.z : 0.0f;
+-            rm[t + SB_S] = p1.keep;
++            rx[t + SB_S] = k1 ? pixel_value1(p1.x, img1.f) : 0.0f;
++            ry[t + SB_S] = k1 ? pixel_value1(p1.y, img2.f) : 0.0f;
++            rb[t + SB_S] = k1 ? p1.z : 0.0f;
++            rm[t + SB_S] = k1;
+         }
+         __syncthreads();
+         kept = kept << 1 | rm[t + HALO];
+@@ -219,8 +222,9 @@ __global__ void __launch_bounds__(SB_S) _ssim_bt_strip_kernel(
+         const int py = gy - 2 * HALO;
+         const size_t o = (base + (size_t)py * W + cx) * 3 + ci;
+         const bool keep = kept >> (2 * HALO) & 1u;
+-        if (keep) dL_dimg1[o] += a[0] + 2.0f * own.x * a[1] + own.y * a[2];
+-        g_blur[o] = keep ? (a[3] + 2.0f * own.z * a[4] + own.y * a[5]) / own.n : 0.0f;
++        const float ox = pixel_value1(own.x, img1.f), oy = pixel_value1(own.y, img2.f);
++        if (keep) dL_dimg1[o] = own.d + (a[0] + 2.0f * ox * a[1] + oy * a[2]);
++        g_blur[o] = keep ? (a[3] + 2.0f * own.z * a[4] + oy * a[5]) / own.n : 0.0f;
+     }
+     if (out_val != nullptr) atomicAddFVec<SB_S>(out_val, val / (3.0f * B * H * W));
+ }
+-- 
+2.56.1
+
