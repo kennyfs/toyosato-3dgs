@@ -88,7 +88,7 @@ if "extract" in steps:
     log["extract_s"] = time.time() - t
     print("extract", log["extract_s"], flush=True)
     # The intrinsics are exact (virtual pinhole views): mark the focal length as known, otherwise every pair is verified
-    # with a fundamental matrix, which is degenerate on close walls (see docs/HANDOFF.md, reverify_calibrated.py).
+    # with a fundamental matrix, which is degenerate on close walls (see docs/details/pipeline-2026-12-01.md, reverify_calibrated.py).
     import sqlite3
     _db = sqlite3.connect(db_path); _db.execute("UPDATE cameras SET prior_focal_length = 1")
     # Adding images to an existing database makes COLMAP create a second camera per folder; the rig step needs one

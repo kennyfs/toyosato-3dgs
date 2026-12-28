@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Rebuild the Kaigake workspace $T after the workstation's /tmp was cleared. Everything comes from Drive (gk:) or the
-# network; nothing here needs the old $T. See docs/HANDOFF.md, "Kaigake: what lives where".
+# network; nothing here needs the old $T. See docs/details/pipeline-2026-12-01.md, "Kaigake: what lives where".
 # Usage: scripts/kai_restore.sh STAGE...   (run on a workstation; heavy steps cap threads)
 #   tools   rclone binary, uv venv from scripts/requirements_ws.txt, wrangler + splat tools (npm), models
 #   state   kai_state.tar.zst: detections (inst), train_v2, localization, frame selections, room/staff masks, site files
