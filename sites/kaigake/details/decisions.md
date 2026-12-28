@@ -1,5 +1,7 @@
 # DECISIONS（舊鎌掛小學校）
 
+> 2026-12-01～04 的完整紀錄。現況在 [`../PROGRESS.md`](../PROGRESS.md)。
+
 格式：日期｜決定｜考慮過的選項｜理由與證據。Toyosato 的決定在 `docs/toyosato/DECISIONS.md`，這裡只記錄不同或新增的部分。
 
 ## 2026-12-01｜沿用 Toyosato M0 的路線
