@@ -17,8 +17,9 @@
 //   opacity); the frame that stays is drawn at full size, as with the resolution. ?msd= sets the moving value, 0 = off.
 import * as THREE from "three";
 
+const FINE_AREA = 2.2;     // zoom from which phones use the fine lists too: (focal length in pixels / 1000)^2 of the still picture; a phone's normal view has 1.7
 const STILL_MS = 250;      // the camera counts as still after this long without a change
-const STEPS = [0.5, 0.75, 1, 1.25, 1.5, 2];      // pixel ratios the moving resolution steps through
+const STEPS = [0.5, 0.75, 1, 1.25, 1.5, 2, 4];      // pixel ratios the moving resolution steps through
 const RETRY_MS = 60000;    // a step that overloaded the device is not tried again for this long
 const HITCH = 3;           // a gap of this many frame intervals is a visible jump in the motion (a stutter)
 const HITCH_SECONDS = 2;   // seconds with a stutter, among the last HITCH_WINDOW seconds of motion, that lower the cap
@@ -51,14 +52,17 @@ const PRESETS = {
     high:    { fps: 0, min: 1, start: 2, move: 2, still: 2, side: 4320, lod: null, shrink: false, sortMs: 0, lodMs: 0 },
   },
 };
-// With vis.js (scenes with visibility lists) every splat drawn is an original one and there are few of them, so these replace the
-// numbers above: vmove, vstill = level of the lists while moving and for the frame that stays (2: splats that fill >= 3 px of the
-// picture, 1: >= 1 px). The battery saver's still frame is as sharp as the others'.
+// With vis.js (scenes with visibility lists) every splat drawn is an original one and there are few of them, so these replace the numbers above. The same place
+// has to look the same moving and still: the same splats (vmove, vstill = level of the lists) and, but for the battery saver, the same resolution (min..move).
+// Far places that turned blurred at every start and sharp again at every stop were what the owner disliked most; the whole picture getting coarser is fine.
+// Battery saver: 30 fps, coarser while moving (still: its resolution at rest). Standard: the display's rate, and less resolution where a device cannot keep up.
+// High: every pixel of the screen, and fewer frames instead.
+// What costs power is the number of pixels, not of splats. Pixel 6a, walking, chip without the screen, battery saver in a room: 2.38 W at ratio 1.5, 1.92 at 1.25,
+// 1.77 at 1; 0.8 with no splats at all. Pixel 10: 1.78 W at 1.5, 1.63 at 1 (Spark at ratio 1: 2.88).
+const FULL = 4;            // more than any screen has: the ratio is then the screen's own
 const VIS = {
-  // Pixel 10, walking, power of the chip: battery saver 1.63 W at ratio 1, 1.78 at 1.5, 2.02 at 2 (Spark at ratio 1: 2.88);
-  // standard, 60 fps at 1.5: 2.60 W (Spark, 30 fps: 4.38). So motion is sharper than with Spark and the still frame has the screen's pixels.
-  touch: { perf: { vmove: 2, vstill: 1, start: 1.5, move: 1.5, still: 3 }, default: { vmove: 2, vstill: 1, start: 1.5, move: 2, still: 3 }, high: { vmove: 1, vstill: 1 } },
-  desktop: { perf: { vmove: 2, vstill: 1, still: 2 }, default: { vmove: 1, vstill: 1 }, high: { vmove: 1, vstill: 1 } },
+  touch: { perf: { min: 1, start: 1, move: 1, still: FULL }, default: { min: 1.5, start: 2, move: 2 }, high: { min: FULL, start: FULL, move: FULL } },
+  desktop: { perf: { min: 1, start: 1.5, move: 1.5 }, default: { min: 1, start: 2, move: 2 }, high: { min: FULL, start: FULL, move: FULL } },
 };
 export const QUALITIES = ["perf", "default", "high"];
 
@@ -85,11 +89,11 @@ export class Frames {
   }
 
   setQuality(q) {
-    const dev = this.touch ? "touch" : "desktop", p = this.vis ? { ...PRESETS[dev][q], ...VIS[dev][q] } : PRESETS[dev][q], num = (k) => { const v = parseFloat(this.params.get(k)); return v >= 0 ? v : null; };
+    const dev = this.touch ? "touch" : "desktop", p = this.vis ? { ...PRESETS[dev][q], vmove: 1, vstill: 1, ...VIS[dev][q] } : PRESETS[dev][q], num = (k) => { const v = parseFloat(this.params.get(k)); return v >= 0 ? v : null; };
     this.quality = q; this.slowAll = false;
     this.fps = num("fps") ?? p.fps; this.fpsFixed = num("fps") !== null;   // ?fps= pins the cap
     const pr = num("pr");
-    this.caps = { min: p.min, move: pr || p.move, still: pr || p.still, side: pr ? Infinity : p.side, shrink: p.shrink };
+    this.caps = { min: num("prmin") ?? p.min, move: pr || p.move, still: pr || p.still, side: pr ? Infinity : p.side, shrink: p.shrink, rest: !pr && this.vis ? VIS[dev][q].still : 0 };      // rest: with vis.js, a resolution of its own at rest
     this.adaptive = !pr && this.params.get("adapt") !== "0";
     this.moveRatio = pr || p.start; this.failed = new Map(); this._bucket();
     const lodn = num("lodn");
@@ -123,7 +127,7 @@ export class Frames {
     const wasMoving = this.moving;
     this.moving = this.hold || now - this.lastMove < STILL_MS;
     this._tick(now);
-    const ratio = this._ratioFor(this.moving ? this.moveRatio : this.caps.still);
+    const ratio = this._ratioFor(this.moving || (this.vis && !this.caps.rest) ? this.moveRatio : this.vis ? this.caps.rest : this.caps.still);
     // A sort that is wanted but neither running nor scheduled only starts from Spark's update, which runs when a frame
     // is rendered.
     if (this.vis) return this._dueVis(now, moved, wasMoving, ratio);
@@ -158,9 +162,14 @@ export class Frames {
     // The lists leave out splats that fill less than 1 px (level 1) or 3 px (level 2) at a focal length of 1000 px. Zoomed in, these cover zoom^2 times
     // the area and are missed far away. So take the finer list there, and further in every splat of the (then narrow) view: that can be 2 million, so
     // while moving only where the finer list has not been too slow, and not on phones. ?zfine=0: never.
-    const zoom = (this._ratioFor(this.caps.still) * innerHeight) / 2 / Math.tan(THREE.MathUtils.degToRad(this.camera.fov / 2)) / 1000, area = this.params.get("zfine") === "0" ? 0 : zoom * zoom;
+    const zoom = (this._ratioFor(this.moving ? this.caps.move : this.caps.rest || this.caps.move) * innerHeight) / 2 / Math.tan(THREE.MathUtils.degToRad(this.camera.fov / 2)) / 1000, area = this.params.get("zfine") === "0" ? 0 : zoom * zoom;
     let level = this.moving ? this.levels.move : this.levels.still; if (level > 1 && 3 * area > 8) level = 1;
-    const all = this.moving ? area > 8 && this.levels.move < 2 && !this.touch && !this.slowAll : area > 5;
+    const every = this.vis.cfg?.all || this.vis.every; if (every) level = 1;      // no lists, or not wanted: moving or not, every splat is drawn, so nothing in the picture comes and goes
+    // Fine lists (vis.fine) leave out only what is hidden (< 0.03 px), so they are right at any zoom. The 1 px list is not, even at a wide view: the far end of a corridor
+    // consists of nothing but splats under 1 px, and without them it is a smear (the middle of the picture 27-34 dB against every splat, the fine list 49-58 dB). A computer
+    // draws the fine list always (200k -> 500k splats there, 140 fps on an RTX 3070); a phone (Pixel 6a: 23 -> 10 fps) and a computer that cannot keep up (slowAll) only when zoomed in.
+    const fine = !every && this.vis.cfg?.fine; if (fine && (area > FINE_AREA || !(area === 0 || this.touch || this.slowAll))) level = 0;
+    const all = every || fine ? false : area > 5 && (!this.moving || (this.levels.move < 2 && !this.touch && !this.slowAll));
     if (level !== this.vis.level || all !== this.vis.all) { this.vis.level = level; this.vis.all = all; this.invalid = true; }
     if (!(this.always || moved || this.invalid || ratio !== this.ratio)) return false;
     if (this.fps > 0 && now - this.lastRender < 1000 / this.fps - 3) return false;
@@ -212,14 +221,10 @@ export class Frames {
     if (this.vis?.all && (b.hitch || lost > 0.08)) { this.slowAll = true; return; }      // zoomed in: back to the lists, before anything that would stay after zooming out
     this.hitches.push(!!b.hitch); if (this.hitches.length > HITCH_WINDOW) this.hitches.shift();
     const rate = 1000 / interval, cap = rate > 66 ? 60 : rate > 33 ? 30 : 0;
+    const low = this.vis ? STEPS.findLast((v) => v < this._ratioFor(this.moveRatio) - 0.01 && v >= this.caps.min) : 0;
     if (cap && !this.fpsFixed && this.hitches.filter(Boolean).length >= HITCH_SECONDS) {
-      // With vis.js a stutter comes from the number of splats, not from a readback: leave out the smallest ones before halving the rate.
-      // Then the resolution, down to 1 and past the steps that the screen's own ratio hides.
-      const low = this.vis ? STEPS.findLast((v) => v < this._ratioFor(this.moveRatio) - 0.01 && v >= Math.max(1, this.caps.min)) : 0;
-      if (this.vis && (this.levels.move < 2 || low)) {
-        if (this.levels.move < 2) this.levels.move = 2; else { this.failed.set(this.moveRatio, now); this.moveRatio = low; }
-        this.hitches = []; this.bad = 0; this.good = 0; this.heavy = 0; return;
-      }
+      // With vis.js a stutter comes from the work of a frame, not from a readback: first the resolution, past the steps that the screen's own ratio hides.
+      if (low) { this.failed.set(this.moveRatio, now); this.moveRatio = low; this.hitches = []; this.bad = 0; this.good = 0; this.heavy = 0; return; }
       this.fps = cap; this.failed.clear(); this.hitches = []; this.bad = 0; this.good = 0; this.heavy = 0;
       return;
     }
@@ -229,13 +234,13 @@ export class Frames {
     if (this.bad >= 2) {
       this.bad = 0;
       this.failed.set(this.moveRatio, now);
-      if (i > 0 && STEPS[i - 1] >= this.caps.min) this.moveRatio = STEPS[i - 1];
+      if (this.vis ? low : i > 0 && STEPS[i - 1] >= this.caps.min) this.moveRatio = this.vis ? low : STEPS[i - 1];
       // The lower cap stays for the session: trying the higher rate again would bring the stutter back each time.
       // The ratios that failed at the higher rate get a fresh chance.
       else if (cap && !this.fpsFixed) { if (this.heavy >= 2) { this.fps = cap; this.failed.clear(); this.heavy = 0; } }
       // At the lowest resolution and 30 fps the per-splat work is what is left: draw fewer splats. This is not undone
       // either, because every change of the target costs a LoD pass and a sort.
-      else if (this.vis) this.levels.move = Math.min(2, this.levels.move + 1);
+      else if (this.vis) this.slowAll = true;      // the 1 px list at a wide view
       else if (this.caps.shrink) this.spark.lodSplatCount = Math.max(2e5, 0.75 * (this.spark.lodSplatCount ?? this.spark.defaultSplatTarget()));
     } else if (this.good >= 6) {
       this.good = 0;

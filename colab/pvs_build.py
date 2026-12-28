@@ -1,5 +1,5 @@
 """Visibility lists for the web viewer. From every sample point (lattice.npz) render the model's splats in six directions and take each splat's
-summed weight in the picture (pixels at a focal length of 1000 px): level 3 >= 3 px, 2 >= 1 px, 1 >= 0.3 px, 0 = not needed there. Splats that are
+summed weight in the picture (pixels at a focal length of 1000 px): level 3 >= 3 px, 2 >= 1 px, 1 >= 0.03 px, 0 = not needed there (hidden). Splats that are
 seen from the same places are then put next to each other, in clusters of 64, so that a list per sample point costs 2 bits a cluster.
 usage: pvs_build.py TAG DIR [--px 1024]   DIR: TAG_*.sog, TAG.json (parts with centre c), lattice.npz, lattice.json
 Writes DIR/pvs_TAG.npz: order_<part> (new position -> old), nlive_<part>, levels (points x clusters, uint8), first_<part>, points; and prints a test at positions between the sample points."""
@@ -9,7 +9,7 @@ from gsplat import rasterization
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "scripts"))
 import sog_io  # noqa: E402
 ap = argparse.ArgumentParser(); ap.add_argument("tag"); ap.add_argument("dir"); ap.add_argument("--px", type=int, default=1024); ap.add_argument("--every", type=int, default=1); ap.add_argument("--tests", type=int, default=24); ap.add_argument("--group", type=int, default=64); ap.add_argument("--reuse", type=int, default=0, help="1: only group again, from the planes and signatures of the last run"); a = ap.parse_args()
-dev = "cuda"; T = lambda x: torch.tensor(np.ascontiguousarray(x), dtype=torch.float32, device=dev); P = a.px; G = a.group; TH = (0.3, 1.0, 3.0); FOC = (1000 / (P / 2)) ** 2
+dev = "cuda"; T = lambda x: torch.tensor(np.ascontiguousarray(x), dtype=torch.float32, device=dev); P = a.px; G = a.group; TH = (0.03, 1.0, 3.0); FOC = (1000 / (P / 2)) ** 2
 K = torch.tensor([[P / 2, 0, P / 2], [0, P / 2, P / 2], [0, 0, 1]], dtype=torch.float32, device=dev)[None]
 F = [np.stack([np.cross(f, u), -np.array(u, float), np.array(f, float)]) for f, u in (((1, 0, 0), (0, 0, 1)), ((0, 1, 0), (0, 0, 1)), ((-1, 0, 0), (0, 0, 1)), ((0, -1, 0), (0, 0, 1)), ((0, 0, 1), (-1, 0, 0)), ((0, 0, -1), (1, 0, 0)))]
 an = np.radians(24); B = np.array([[np.cos(an), np.sin(an), 0], [-np.sin(an), np.cos(an), 0], [0, 0, 1]])      # merged -> building axes
@@ -56,7 +56,7 @@ bits = torch.arange(7, -1, -1, device=dev, dtype=torch.uint8); lev = []; ns = [0
 for i in range(len(L)):
     pl = torch.tensor(planes[i], device=dev); lv = ((pl[:, :, None] >> bits) & 1).view(3, -1)[:, :N].sum(0).to(torch.uint8); cl = clus(lv); lev.append(cl.cpu().numpy())
     for t in range(3): ns[t] += int((lv > t).sum()) / len(L); nc[t] += int((cl > t).sum()) * G / len(L)
-lev = np.stack(lev); out["levels"] = lev; np.savez_compressed(f"{a.dir}/pvs_{a.tag}.npz", **out); print("mean splats a point needs (>= 0.3, 1, 3 px)", [int(x) for x in ns], "in clusters", [int(x) for x in nc], flush=True)
+lev = np.stack(lev); out["levels"] = lev; np.savez_compressed(f"{a.dir}/pvs_{a.tag}.npz", **out); print(f"mean splats a point needs (>= {TH} px)", [int(x) for x in ns], "in clusters", [int(x) for x in nc], flush=True)
 import zlib      # what the lists would weigh: 2 bits a cluster, XOR with the neighbouring point
 ix = {tuple(x): i for i, x in enumerate(L.tolist())}; pk = np.packbits(np.stack([lev & 1, lev >> 1], 1).astype(np.uint8), axis=2); dl = pk.copy()
 for i, x in enumerate(L.tolist()):

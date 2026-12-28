@@ -6,6 +6,9 @@ page's errors here and runs what it is told, without a debugger.
   remote.py run PORT 'JS' [SECONDS]      runs JS (async; its return value is printed as JSON) in the page that was opened last; window.__v holds the viewer's parts
   remote.py log PORT             the messages so far
 
+window.__df = (draw) => { draw(); ... } in the page replaces the drawing of a picture (fuzz.js checks pictures that way). A tab that is no longer the last one opened
+goes to /done.html, because its waiting requests would use up the browser's connections.
+
 Listens on 127.0.0.1 only. ROOT/scenes and ROOT/lib are shared by all folders and may be kept by the browser."""
 import gzip, http.server, itertools, json, os, re, sys, threading, time, urllib.parse, urllib.request
 
@@ -22,6 +25,10 @@ log, todo, answers, cond, ids = [], [], {}, threading.Condition(), itertools.cou
 class H(http.server.SimpleHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     def log_message(self, *a): pass
+    def parse_request(self):      # Chrome through adb once put the end of a TLS connection (17 03 03 ...) in front of a plain request
+        r = self.raw_requestline
+        if r[:1] < b" " and (m := re.search(rb"(GET|POST) /.*", r, re.S)): self.raw_requestline = m.group(0)
+        return super().parse_request()
     def send(self, code, b=b"", kind="application/json", head=()):
         self.send_response(code); self.send_header("Content-Type", kind); self.send_header("Content-Length", str(len(b)))
         for k, v in head: self.send_header(k, v)
@@ -48,16 +55,18 @@ class H(http.server.SimpleHTTPRequestHandler):
             with cond:
                 if me not in seen: seen.add(me); last[0] = me
                 end = time.time() + 20
-                while time.time() < end and not (todo and last[0] == me): cond.wait(1)
+                while time.time() < end and not todo and last[0] == me: cond.wait(1)
                 t = todo.pop(0) if todo and last[0] == me else None
+                if last[0] != me: t = {"id": "old", "js": "location.replace('/done.html')"}      # an older tab: stop asking, so that it does not use up the browser's connections
             return self.send(200, json.dumps(t).encode()) if t else self.send(204)
         if path == "/log": return self.send(200, "\n".join(log).encode(), "text/plain")
         f = self.translate_path(path)
+        if path == "/done.html": return self.send(200, b"<!doctype html><title>done</title>This test tab can be closed.", "text/html")
         if not os.path.isfile(f): return self.send(404)
         b = open(f, "rb").read(); share = path.startswith(("/scenes/", "/lib/")); head = [("Cache-Control", "max-age=86400" if share else "no-store")]
         if path.endswith("/index.html"):
             s = b.decode(); assert s.count("let vis = null;\n") == 1 and s.count('<script type="importmap">') == 1
-            b = s.replace('<script type="importmap">', f'<script>{SCRIPT}</script>\n<script type="importmap">').replace("let vis = null;\n", HOOK).replace('"./lib/', '"../lib/').encode()
+            b = s.replace('<script type="importmap">', f'<script>{SCRIPT}</script>\n<script type="importmap">').replace("let vis = null;\n", HOOK).replace("perf.render(drawFrame)", "perf.render(window.__df ? () => window.__df(drawFrame) : drawFrame)").replace('"./lib/', '"../lib/').encode()
         if path.endswith((".js", ".html", ".json")) and "gzip" in self.headers.get("Accept-Encoding", ""): b = gzip.compress(b, 6); head.append(("Content-Encoding", "gzip"))
         sent[0] += len(b); self.send(200, b, self.guess_type(f), head)
 

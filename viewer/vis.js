@@ -102,15 +102,15 @@ export class Vis {
     this.worker = new Worker(new URL(`./visworker.js${version}`, import.meta.url), { type: "module" }); this.worker.onmessage = (e) => this._message(e.data);
     this.worker.onerror = (e) => this._fail(`worker: ${e.message}`);
     this.onFail = null; this.failed = ""; this.proved = false; this.strikes = 0;      // see _prove
-    this.on = false; this.sent = 0; this.all = false; this.level = 1; this.max = 3e6; this.sd = Math.sqrt(8); this.n = 0; this.stats = {}; this.w = 1280; this.h = 720;
+    this.on = false; this.sent = 0; this.all = false; this.every = false; this.level = 1; this.max = 3e6; this.sd = Math.sqrt(8); this.n = 0; this.stats = {}; this.w = 1280; this.h = 720;
     this._reset();
   }
   _reset() { this.parts = []; this.wait = new Map(); this.lists = new Set(); this.order = null; this.fresh = null; this.asked = ""; this.seq = 0; this.busy = false; this.n = 0; this.has = []; this.drawn = null; this.gain = 1; }
 
   // ---- scene ----
-  // cfg: { G, lists: { cell: url }, toBuilding: 4x4 column-major viewer -> building axes }; parts: scenes.json parts with cell, m, n
+  // cfg: { G, lists: { cell: url }, toBuilding: 4x4 column-major viewer -> building axes }, or { G, all: true }: no lists, every splat in the view is drawn; parts: scenes.json parts with cell, m, n
   open(cfg, parts) {
-    this.close(); this.on = true; this.cfg = cfg; this.toB = new THREE.Matrix4().fromArray(cfg.toBuilding);
+    this.close(); this.on = true; this.cfg = cfg; this.toB = new THREE.Matrix4(); if (cfg.toBuilding) this.toB.fromArray(cfg.toBuilding);
     const heights = [0, 0, 0, 0]; let pal = 0;      // where every part goes in the shared textures: the shortest column
     this.parts = parts.map((p, id) => { const h = Math.ceil(p.n / COL), c = heights.indexOf(Math.min(...heights)), q = { id, cell: p.cell, m: p.m, n: p.n, x: c * COL, y: heights[c], pal, ready: false, first: p.first ?? 0, gain: 1, opacity: 1 }; heights[c] += h; pal += p.palette ?? 1024; return q; });
     if (this.parts.length > PARTS || this.parts.some((p) => p.n > MAXN)) throw new Error("too many parts or splats in a part");
@@ -119,7 +119,7 @@ export class Vis {
   close() { if (this.on) { this.worker.postMessage({ t: "clear" }); this._drop(); } this.on = false; for (const w of this.wait.values()) w.reject(new Error("closed")); this._reset(); }
   loadPart(id, url, onProgress) {
     const p = this.parts[id], c = p.cell, G = this.cfg.G;
-    if (!this.lists.has(c)) { this.lists.add(c); this.worker.postMessage({ t: "list", cell: c, url: new URL(this.cfg.lists[c], document.baseURI).href }); }
+    if (!this.cfg.all && !this.lists.has(c)) { this.lists.add(c); this.worker.postMessage({ t: "list", cell: c, url: new URL(this.cfg.lists[c], document.baseURI).href }); }
     this.worker.postMessage({ t: "part", id, url: new URL(url, document.baseURI).href, cell: c, first: p.first, m: p.m, G });
     return new Promise((resolve, reject) => this.wait.set(id, { resolve, reject, onProgress }));
   }
@@ -180,7 +180,7 @@ export class Vis {
   // ---- every frame ----
   // Asks the worker for a new order when the camera, the shown cells or the level changed since the last request.
   ask(cells, all = false) {      // all: every splat of these cells, not only what the lists say
-    if (!this.on || this.busy) return; const soft = this.all && !all; all ||= soft;
+    if (!this.on || this.busy) return; const every = !!this.cfg.all || this.every, soft = this.all && !all && !every; all ||= soft || every;
     const c = this.camera; c.updateMatrixWorld(); const e = c.matrixWorld.elements, P = c.projectionMatrix.elements, vx = 1 / P[0], vy = 1 / P[5], tx = 1.4 * vx, ty = 1.4 * vy, lim = (v, px) => Math.max(1.4, 1 + 2 * CAP / px) * v, lx = lim(vx, this.w), ly = lim(vy, this.h);
     const id = [cells.join(), all, soft, this.level, this.max, tx.toFixed(4), ty.toFixed(4), lx.toFixed(3), ly.toFixed(3), ...[0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14].map((i) => e[i].toFixed(4))].join(); if (id === this.asked) return;
     this.asked = id; this.busy = true; this.sent = performance.now(); const b = new THREE.Vector3(e[12], e[13], e[14]).applyMatrix4(this.toB);
@@ -194,7 +194,11 @@ export class Vis {
     if (o && !this.fresh && this.slabs && this.half && o.key === now.key && now.rel.every((r, i) => Math.abs(r / o.rel[i] - 1) < 0.0005)) { this.gain = ref / o.ref; return true; }
     this.drawn = now; this.gain = 1; return false;
   }
-  // Pass 1. Call before the scene is drawn; w, h: size of the picture in pixels.
+  // Everything that goes into this renderer's own buffers. Call before the scene is drawn; w, h: size of the picture in pixels. The picture itself is then drawn in one
+  // go (three.js the sky, draw() the splats over it): a phone's GPU works in tiles, and leaving the picture for the slabs and coming back to it made a
+  // Pixel 10 lose a part of the tiles in Firefox (black or old blocks), besides writing the whole picture out and in again.
+  prepare(w, h) { this.project(w, h); if (this.on && this.n && this.slabs && !this.kept) this._slabs(w, h); }
+  // Pass 1.
   project(w, h) {
     this.w = w; this.h = h; if (!this.on) return; this.camera.updateMatrixWorld(); this.kept = this._same(w, h); if (this.kept) return;
     const gl = this.gl, d = this.fresh; gl.activeTexture(gl.TEXTURE0); gl.bindBuffer(gl.PIXEL_UNPACK_BUFFER, null);
@@ -226,14 +230,17 @@ export class Vis {
   }
   // Pass 2, onto the framebuffer that is bound (after three.js has drawn the sky into it).
   draw(w, h) {
-    if (!this.on || !this.n) return; const gl = this.gl, { p, u } = this.drw, out = this.slabs ? gl.getParameter(gl.DRAW_FRAMEBUFFER_BINDING) : null;
-    if (this.kept) { this._compose(w, h, out); return; }
-    if (this.slabs) this._buffer(w, h);
-    gl.useProgram(p); gl.bindVertexArray(this.vao); gl.viewport(0, 0, w, h); gl.disable(gl.DEPTH_TEST); gl.disable(gl.CULL_FACE); gl.disable(gl.SCISSOR_TEST); gl.disable(gl.STENCIL_TEST); gl.colorMask(true, true, true, true);
+    if (!this.on || !this.n) return;
+    if (this.slabs) this._compose(w, h); else { const { gl, u } = this._splats(w, h); gl.uniform1i(u.from, 0); gl.uniform1i(u.dir, 1); gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 8, this.n); this.renderer.resetState(); }
+  }
+  _splats(w, h) {      // the state for drawing splats
+    const gl = this.gl, { p, u } = this.drw; gl.useProgram(p); gl.bindVertexArray(this.vao); gl.viewport(0, 0, w, h); gl.disable(gl.DEPTH_TEST); gl.disable(gl.CULL_FACE); gl.disable(gl.SCISSOR_TEST); gl.disable(gl.STENCIL_TEST); gl.colorMask(true, true, true, true);
     gl.enable(gl.BLEND); gl.blendEquation(gl.FUNC_ADD); gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
     gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, this.t0); gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, this.t1); gl.uniform1i(u.p0, 0); gl.uniform1i(u.p1, 1);
-    gl.uniform2f(u.size, w, h); gl.uniform1f(u.sd, this.sd); gl.uniform1f(u.minA, 0.5 / 255);
-    if (!this.slabs) { gl.uniform1i(u.from, 0); gl.uniform1i(u.dir, 1); gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 8, this.n); this.renderer.resetState(); return; }
+    gl.uniform2f(u.size, w, h); gl.uniform1f(u.sd, this.sd); gl.uniform1f(u.minA, 0.5 / 255); return { gl, p, u };
+  }
+  _slabs(w, h) {
+    this._buffer(w, h); const { gl, p, u } = this._splats(w, h);
     // Front to back: indoors some 150 splats lie over each other in every pixel, and almost half of them behind what is already opaque. After
     // each slab the pixels that are 99 % covered get depth 0, and the GPU skips the later splats there. Then the result goes over the sky.
     gl.bindFramebuffer(gl.FRAMEBUFFER, this.fbC); gl.clearColor(0, 0, 0, 0); gl.clearDepth(1); gl.depthMask(true); gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
@@ -247,10 +254,10 @@ export class Vis {
       gl.enable(gl.BLEND); gl.blendFunc(gl.ONE_MINUS_DST_ALPHA, gl.ONE); gl.depthFunc(gl.LESS); gl.depthMask(false); gl.depthRange(0, 1);
       gl.uniform1i(u.from, this.n - 1 - a); gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 8, b - a);
     }
-    gl.invalidateFramebuffer(gl.FRAMEBUFFER, [gl.DEPTH_ATTACHMENT]); this._compose(w, h, out);
+    gl.invalidateFramebuffer(gl.FRAMEBUFFER, [gl.DEPTH_ATTACHMENT]); gl.bindFramebuffer(gl.FRAMEBUFFER, null); this.renderer.resetState();
   }
-  _compose(w, h, out) {
-    const gl = this.gl, { p, u } = this.copy; gl.bindFramebuffer(gl.FRAMEBUFFER, out); gl.viewport(0, 0, w, h); gl.useProgram(p); gl.bindVertexArray(this.vao); gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D, this.tC); gl.uniform1i(u.t, 2); gl.uniform1f(u.gain, this.gain);
+  _compose(w, h) {
+    const gl = this.gl, { p, u } = this.copy; gl.viewport(0, 0, w, h); gl.useProgram(p); gl.bindVertexArray(this.vao); gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D, this.tC); gl.uniform1i(u.t, 2); gl.uniform1f(u.gain, this.gain);
     for (const k of [gl.DEPTH_TEST, gl.CULL_FACE, gl.SCISSOR_TEST, gl.STENCIL_TEST]) gl.disable(k); gl.colorMask(true, true, true, true); gl.enable(gl.BLEND); gl.blendEquation(gl.FUNC_ADD); gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
     gl.drawArrays(gl.TRIANGLES, 0, 3); this.renderer.resetState();
   }

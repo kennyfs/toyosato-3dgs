@@ -7,7 +7,7 @@
 //
 // index.html reads cellNow, aeS, curveC and curveG (also its test hook, colab/cells_check.py).
 import * as THREE from "three";
-import { lodOf } from "./memory.js?v=12271000";
+import { lodOf } from "./memory.js?v=12290215";
 
 export let cellNow = -1, lockedCell = -1, away = false, aeS = 0, curveC = null, curveG = 1;
 let aeD = 0;      // the factor that the picture has: aeS, but only changed in steps too small to see (0.05 %), and everywhere at once
@@ -91,19 +91,21 @@ export function stepCells(dt, parts, sky) {
 // autoexp.cell (a cell number or a list). autoexp.unit {cell: u}: that cell's model is in photo values u times darker than
 // the common units (exterior photos have their own exposure reference), so its factor is scaled by u^(1/2.4) and the
 // brightness stays continuous across cells.
-let pathFor = null, pathCell = -2, pathT = 1, pathPts = [];
+// A point may have a sixth value: the light (common units) that every training photo around there shows as plain white. What reaches it is
+// drawn white (drawPicture), however far the brightness is turned down: its real value is in no photo. ?white=0 leaves it out.
+let pathFor = null, pathCell = -2, pathT = 1, pathPts = [], pathW = 0, curveW = 0;
 const GREY = THREE.LinearSRGBColorSpace;
 const inAe = (ae, c) => !!ae && (Array.isArray(ae.cell) ? ae.cell.includes(c) : c === ae.cell);
 const unitOf = (ae, c) => (ae?.unit?.[c] ?? 1) ** (1 / 2.4);
-const curveOf = (ae, c) => ae?.curves?.[c] ?? ae?.curve;   // autoexp.curves {cell: curve}: cells trained with another tone curve
+const curveOf = (ae, c) => { const q = ae?.curves?.[c] ?? ae?.curve; if (q?.plain) Object.assign(q, { a: 1e3, k: 1, xm: 2e3 }); return q; };   // autoexp.curves {cell: curve}: cells trained with another tone curve
 
 // Only points of the camera's own cell (a wall separates the others), weighted around the nearest ones however far they
 // are (flying above the courtyard keeps the exposure of the path below).
-export function pathFactor(P, sigma, c) {
+export function pathFactor(P, sigma, c, i = 3) {
   let m = Infinity, s = 0, v = 0;
   const d2 = (q) => (q[0] - c.x) ** 2 + (2 * (q[1] - c.y)) ** 2 + (q[2] - c.z) ** 2;
   for (const q of P) m = Math.min(m, d2(q));
-  for (const q of P) { const k = Math.exp(-(d2(q) - m) / (2 * sigma ** 2)); s += k; v += k * Math.log(q[3]); }
+  for (const q of P) { const k = Math.exp(-(d2(q) - m) / (2 * sigma ** 2)); s += k; v += k * Math.log(q[i]); }
   return Math.exp(v / s);
 }
 
@@ -113,7 +115,10 @@ export function autoExposure(dt, parts, sky, on) {
   if (ae && on) {
     const again = pathFor !== ae || pathCell !== cellNow;
     if (again) { pathFor = ae; pathCell = cellNow; const own = ae.pts.filter((q) => q[4] === cellNow); pathPts = own.length ? own : ae.pts; }
-    if (again || moved) pathT = pathFactor(pathPts, ae.sigma, ctx.camera.position);   // 850 points: only when the camera moved
+    if (again || moved) {   // 850 points: only when the camera moved
+      pathT = pathFactor(pathPts, ae.sigma, ctx.camera.position);
+      pathW = ctx.params.get("white") !== "0" && pathPts.every((q) => q[5] > 0) ? pathFactor(pathPts, ae.sigma, ctx.camera.position, 5) / (ae.unit?.[cellNow] ?? 1) : 0;
+    }
     t = pathT;
     meterT += dt;
     if (ae.live && liveF) { const r = ae.live.range, f = t * (liveF / t) ** (ae.live.mix ?? 1); t = r ? Math.min(Math.max(f, t * 2 ** (-r / 2.4)), t * 2 ** (r / 2.4)) : f; }
@@ -122,6 +127,7 @@ export function autoExposure(dt, parts, sky, on) {
   else if (Math.abs(Math.log(t / aeS)) > 0.004) aeS *= Math.exp(Math.log(t / aeS) * (1 - Math.exp(-dt / (ae?.live?.tau ?? ae?.tau ?? 0.4))));
   if (!aeD || Math.abs(Math.log(aeS / aeD)) > 0.0005) aeD = aeS;
   const { frames } = ctx, here = inAe(ae, cellNow), g0 = aeD * unitOf(ae, cellNow);
+  const white = here && on ? pathW : 0; if (Math.abs(white - curveW) > 1e-3 * curveW) { curveW = white; frames.invalidate(); }
   showCurve(here ? curveOf(ae, cellNow) ?? null : null, g0, ae?.disp?.cells?.includes(cellNow) ? ae.disp : null);
   if (sky) { const g = here && curveOf(ae, cellNow) ? g0 : 1, u = sky.material.uniforms.gain; if (u.value !== g) { u.value = g; frames.invalidate(); } }
   if (ae) {      // all parts at once, so that their ratios stay exact (vis.js then only scales the picture it has)
@@ -133,7 +139,8 @@ export function autoExposure(dt, parts, sky, on) {
 // ---- passes on the finished picture ----
 const quadVs = "varying vec2 u; void main() { u = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }";
 // The picture's value v (brightness factor g still in it) back to linear light: sRGB decoded, training curve inverted.
-const toLinear = `vec3 toLinear(vec3 p) { vec3 v = min(p / g, 1.0), y = mix(v / 12.92, pow((v + 0.055) / 1.055, vec3(2.4)), step(0.04045, v));
+// hi: the largest colour value kept (1; more for a model trained on photos in their own exposure, whose colours go beyond 1: curve {plain: true, hi} = no training curve).
+const toLinear = `uniform float hi; vec3 toLinear(vec3 p) { vec3 v = min(p / g, hi), y = mix(v / 12.92, pow((v + 0.055) / 1.055, vec3(2.4)), step(0.04045, v));
   return mix(y, c.x + (exp((y - c.x) / (1.0 - c.x) * L) - 1.0) / c.y, step(c.x, y)); }`;
 function pass(uniforms, fragmentShader) {
   const mat = new THREE.ShaderMaterial({ depthTest: false, depthWrite: false, toneMapped: false, vertexShader: quadVs, fragmentShader, uniforms });
@@ -181,8 +188,8 @@ export function finishFrame(on) { meterFrame(on); drawPicture(); }   // right af
 // Live light meter (scene.autoexp.live = {key, tau, range, mix}): like a camera's auto ISO, measured on the finished picture
 // instead of taken from the walked path's camera. Every 0.2 s of rendering, the picture (before the curve pass) is shrunk to
 // 32 x 18 cells of 4 x 4 samples; each sample is decoded back to linear light of the current cell's model, the cells' mean log
-// luminance is read back, and the factor becomes key / median luminance (common units). The median ignores a bright sky or
-// window that fills less than half of the view. mix (0..1, default 1): only that share of the difference (in stops) to the path
+// luminance is read back, and the factor becomes key / its middle (common units): the mean of the middle half. It hardly sees a bright sky or
+// window that fills less than a quarter of the view, and unlike the median it does not jump where sun and shade share the picture. mix (0..1, default 1): only that share of the difference (in stops) to the path
 // points' factor is applied; with range r (stops) the result stays within r of theirs. The factor eases over live.tau seconds.
 // The values come back a frame or two later (frames.js reads them at the start of a tick):
 // reading them at once made the page wait for the GPU five times a second. ?meter=sync does that.
@@ -194,7 +201,7 @@ function meterFrame(on) {
   if (!ae?.live || !on || !curve || !inAe(ae, cellNow)) { if (liveF) { liveF = null; } meterGen++; return; }
   if (meterT < 0.2 || meterBusy) return; meterT = 0;
   const unitNow = ae.unit?.[cellNow] ?? 1, { renderer } = ctx;
-  meter ??= { ...pass({ t: { value: null }, g: { value: 1 }, c: { value: new THREE.Vector3() }, L: { value: 1 }, px: { value: new THREE.Vector2(1 / (4 * MW), 1 / (4 * MH)) } },
+  meter ??= { ...pass({ t: { value: null }, g: { value: 1 }, c: { value: new THREE.Vector3() }, L: { value: 1 }, hi: { value: 1 }, px: { value: new THREE.Vector2(1 / (4 * MW), 1 / (4 * MH)) } },
     `varying vec2 u; uniform sampler2D t; uniform float g, L; uniform vec3 c; uniform vec2 px; ${toLinear}
       void main() {
         float acc = 0.0;
@@ -204,12 +211,13 @@ function meterFrame(on) {
         gl_FragColor = vec4(floor(e / 256.0) / 255.0, mod(e, 256.0) / 255.0, 0.0, 1.0);
       }`), rt: new THREE.WebGLRenderTarget(MW, MH, { depthBuffer: false }), buf: new Uint8Array(MW * MH * 4), v: new Float32Array(MW * MH) };
   const U = meter.mat.uniforms;
-  U.t.value = picture(); U.g.value = aeD * unitNow ** (1 / 2.4); U.c.value.set(curve.a, curve.k, curve.xm); U.L.value = curveL(curve);
+  U.t.value = picture(); U.g.value = aeD * unitNow ** (1 / 2.4); U.c.value.set(curve.a, curve.k, curve.xm); U.L.value = curveL(curve); U.hi.value = curve.hi ?? 1;
   const rt0 = renderer.getRenderTarget(); renderer.setRenderTarget(meter.rt); renderer.render(meter.scene, meter.cam); renderer.setRenderTarget(rt0);
   const gen = meterGen, use = () => {
     meterBusy = false; if (gen !== meterGen) return;   // switched off, or another scene
     const { buf, v } = meter; for (let i = 0; i < v.length; i++) v[i] = (buf[i * 4] * 256 + buf[i * 4 + 1]) / 65535 * 16 - 12;
-    const f = Math.pow(ae.live.key / (Math.exp(v.sort()[v.length >> 1]) * unitNow), 1 / 2.4);
+    const q = v.length >> 2, mid = v.sort().subarray(q, v.length - q).reduce((x, y) => x + y, 0) / (v.length - 2 * q);
+    const f = Math.pow(ae.live.key / (Math.exp(mid) * unitNow), 1 / 2.4);
     if (!liveF || Math.abs(Math.log(f / liveF)) > 0.01) { liveF = f; ctx.frames.invalidate(); }
   };
   if (ctx.params.get("meter") === "sync") { renderer.readRenderTargetPixels(meter.rt, 0, 0, MW, MH, meter.buf); use(); }
@@ -221,7 +229,8 @@ function meterFrame(on) {
 // for every g, also where the curve itself no longer matters (above about 1.5): the pass applies g in linear light, the plain picture to sRGB
 // values, and going from one to the other was a jump of 7 levels. Cells with autoexp.disp: models trained on photos linearised
 // with the camera's own response (not sRGB) are encoded back through that response (disp.lut: camera value per channel at
-// log-linear steps disp.l0..l1), so the picture keeps the camera's contrast.
+// log-linear steps disp.l0..l1), so the picture keeps the camera's contrast. Cells in autoexp.shoulder.cells {a, k, xm}: what is
+// brighter than the screen is rolled off instead of cut, all channels together, so sunlit walls keep detail and get no colour fringes.
 let curveD = null, curvePass = null;
 function showCurve(c, g, d) {
   const on = c, dd = on ? d : null;
@@ -230,18 +239,23 @@ function showCurve(c, g, d) {
 function drawPicture() {   // picture -> canvas, through the curve if there is one; the last step to 8 bits gets +-0.5 step of ordered noise, so that smooth walls do not band
   if (!curveC && !target) return;
   const { renderer } = ctx;
-  const P = curvePass ??= pass({ t: { value: null }, g: { value: 1 }, c: { value: new THREE.Vector3() }, L: { value: 1 }, lut: { value: null }, lr: { value: new THREE.Vector3() }, on: { value: 1 }, dith: { value: 0 } },
-    `varying vec2 u; uniform sampler2D t; uniform float g, L, on, dith; uniform vec3 c; uniform sampler2D lut; uniform vec3 lr; ${toLinear}
+  const P = curvePass ??= pass({ t: { value: null }, g: { value: 1 }, c: { value: new THREE.Vector3() }, L: { value: 1 }, hi: { value: 1 }, lut: { value: null }, lr: { value: new THREE.Vector3() }, sh: { value: new THREE.Vector3() }, wl: { value: 0 }, on: { value: 1 }, dith: { value: 0 } },
+    `varying vec2 u; uniform sampler2D t; uniform float g, L, on, dith, wl; uniform vec3 c; uniform sampler2D lut; uniform vec3 lr, sh; ${toLinear}
       float ign(vec2 p) { return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715)))); }
       void main() {
         vec3 n = dith * (vec3(ign(gl_FragCoord.xy), ign(gl_FragCoord.xy + 47.0), ign(gl_FragCoord.xy + 113.0)) - 0.5) / 255.0;
         if (on < 0.5) { gl_FragColor = vec4(texture2D(t, u).rgb + n, 1.0); return; }
-        vec3 o = toLinear(texture2D(t, u).rgb) * pow(g, 2.4);
+        vec3 o = toLinear(texture2D(t, u).rgb); float blown = wl > 0.0 ? smoothstep(0.62 * wl, 0.8 * wl, min(o.r, min(o.g, o.b))) : 0.0; o *= pow(g, 2.4);
         if (lr.z > 0.5) {  // camera response: LUT texel centres at (i + 0.5) / n, n = lr.z
           vec3 s = (clamp((log(max(o, 1e-7)) - lr.x) / (lr.y - lr.x), 0.0, 1.0) * (lr.z - 1.0) + 0.5) / lr.z;
           gl_FragColor = vec4(texture2D(lut, vec2(s.r, 0.5)).r, texture2D(lut, vec2(s.g, 0.5)).g, texture2D(lut, vec2(s.b, 0.5)).b, 1.0);
-        } else { o = min(o, 1.0); gl_FragColor = vec4(mix(o * 12.92, 1.055 * pow(max(o, 1e-6), vec3(1.0 / 2.4)) - 0.055, step(0.0031308, o)), 1.0); }
-        gl_FragColor.rgb += n;
+        } else {
+          if (sh.y > 0.0) {  // soft highlights: the brightest channel follows a logarithmic shoulder (linear below sh.x, 1 at sh.z), the others keep their ratio to it and fade to white near the end
+            float m = max(o.r, max(o.g, o.b));
+            if (m > sh.x) { float w = min(sh.x + log(1.0 + sh.y * (m - sh.x)) / sh.y, 1.0); o = mix(o * (w / m), vec3(w), smoothstep(0.8, 1.0, w)); }
+          }
+          o = min(o, 1.0); gl_FragColor = vec4(mix(o * 12.92, 1.055 * pow(max(o, 1e-6), vec3(1.0 / 2.4)) - 0.055, step(0.0031308, o)), 1.0); }
+        gl_FragColor.rgb = mix(gl_FragColor.rgb, vec3(1.0), blown) + n;
       }`);
   if (curveD && P.lutSrc !== curveD) {
     P.lutTex?.dispose(); const n = curveD.lut.length, b = new Uint8Array(n * 4); curveD.lut.forEach((q, i) => { b.set(q, i * 4); b[i * 4 + 3] = 255; });
@@ -249,7 +263,8 @@ function drawPicture() {   // picture -> canvas, through the curve if there is o
   }
   const U = P.mat.uniforms;
   U.lut.value = curveD ? P.lutTex : null; U.lr.value.set(curveD?.l0 ?? 0, curveD?.l1 ?? 1, curveD ? curveD.lut.length : 0);
-  U.t.value = picture(); U.on.value = curveC ? 1 : 0; U.dith.value = target ? 1 : 0;
-  if (curveC) { U.g.value = curveG; U.c.value.set(curveC.a, curveC.k, curveC.xm); U.L.value = curveL(curveC); }
+  const hi = curveC && cur?.autoexp?.shoulder, own = hi && hi.cells.includes(cellNow); U.sh.value.set(own ? hi.a : 0, own ? hi.k : 0, own ? hi.xm : 0);
+  U.t.value = picture(); U.wl.value = curveW; U.on.value = curveC ? 1 : 0; U.dith.value = target ? 1 : 0;
+  if (curveC) { U.g.value = curveG; U.c.value.set(curveC.a, curveC.k, curveC.xm); U.L.value = curveL(curveC); U.hi.value = curveC.hi ?? 1; }
   const ac = renderer.autoClear; renderer.autoClear = false; renderer.render(P.scene, P.cam); renderer.autoClear = ac;
 }

@@ -1,6 +1,6 @@
 // Worker of vis.js: loads SOG parts and visibility lists, and picks and sorts the splats that the camera needs.
 // A model ("cell") is a set of parts whose splats are ordered in clusters of G; a list file (TAG.vis) says for sample points in space
-// which clusters matter there: level 2 >= 3 px, level 1 >= 1 px of picture (summed weight at a focal length of 1000 px).
+// which clusters matter there: level 1, those that fill some pixels of the picture together (6; toyosato outdoors 8) (in older files: that have a splat of >= 1 px), level 0, all that are not hidden (a splat of >= 0.03 px); pixels at a focal length of 1000 px. Older files have a level 2, >= 3 px, instead of 0.
 const cells = new Map();      // cell -> { list, parts: [{ id, first, n, pos, sph, size, reach }] }
 const SD = Math.sqrt(8);      // a splat is drawn out to this many standard deviations (vis.js)
 let gen = 0;
@@ -66,7 +66,7 @@ async function decodePart(g, file, { id, cell, first, m, G }) {
 const cellOf = (c) => { if (!cells.has(c)) cells.set(c, { list: null, parts: [] }); return cells.get(c); };
 
 // TAG.vis: uint32 length of the JSON header, the header {g, clusters, points, step: [fine, coarse]}, then deflated: points x 4 int16 (i, j, k, step index),
-// then two bit planes a point (level >= 1, level >= 2), each XORed with what the neighbours one step back in k, j and i say (majority of three, else the first).
+// then two bit planes a point (px: level 1 and level 0; files without px: level 1 and level 2), each XORed with what the neighbours one step back in k, j and i say (majority of three, else the first).
 async function loadList({ cell, url }) {
   const g = gen, b = await get(url), hl = new DataView(b.buffer).getUint32(0, true), h = JSON.parse(new TextDecoder().decode(b.subarray(4, 4 + hl)));
   const raw = new Uint8Array(await new Response(new Blob([b.subarray(4 + hl)]).stream().pipeThrough(new DecompressionStream("deflate"))).arrayBuffer());
@@ -102,7 +102,7 @@ function active(C, b, level) {      // cluster numbers, cached until the camera 
   const L = C.list, r = corners(L, b), id = `${r.join()}|${level}|${C.parts.length}`;
   if (C.id === id) return C.act;
   const h = L.row / 2, u = new Uint8Array(h);
-  for (const p of r) { const o = p * L.row; union(u, L.bits, o + (level > 1 ? h : 0), h); }
+  for (const p of r) { const o = p * L.row; union(u, L.bits, o + ((L.px ? level < 1 : level > 1) ? h : 0), h); }
   C.act = C.parts.map((p) => { const a = []; for (let c = 0; c < p.k; c++) { const q = p.first + c; if (u[q >> 3] & (128 >> (q & 7))) a.push(c); } return a; });
   C.id = id; return C.act;
 }
@@ -135,7 +135,7 @@ function sort(v) {      // v: { cells, pos, fwd, right, up, tx, ty (view with ro
   let n = 0, level = v.level;
   for (;; level++) {
     n = 0; let need = 0; const work = [];
-    for (const c of v.cells) { const C = cells.get(c); if (!C?.list) continue; const A = weigh(C, v.all ? all(C) : active(C, v.b, level), level === v.level ? step : 0, far || C.seq !== prev || C.count !== C.parts.length); C.count = C.parts.length; C.parts.forEach((p, i) => { work.push([p, A[i]]); need += A[i].length * G; }); }
+    for (const c of v.cells) { const C = cells.get(c); if (!C || !(C.list || v.all)) continue; const A = weigh(C, v.all ? all(C) : active(C, v.b, level), level === v.level ? step : 0, far || C.seq !== prev || C.count !== C.parts.length); C.count = C.parts.length; C.parts.forEach((p, i) => { work.push([p, A[i]]); need += A[i].length * G; }); }
     for (const c of v.cells) { const C = cells.get(c); if (C) C.seq = v.seq; }
     reserve(need);
     for (const [p, A] of work) {

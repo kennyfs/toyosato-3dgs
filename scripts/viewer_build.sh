@@ -28,6 +28,10 @@ for m in metas:
     need |= {q["url"] for q in m.get("parts") or []} | set(m.get("urls") or []) | {m[k] for k in ("url", "collision") if isinstance(m.get(k), str)} | {(m.get("sky") or {}).get("url")} | set(((m.get("vis") or {}).get("lists") or {}).values())
 need = {re.sub(r"\?.*", "", u) for u in need if u and "://" not in u}
 bad += [f"missing or empty: {u}" for u in sorted(need) if not (os.path.exists(P(u)) and os.path.getsize(P(u)))]
+import io, zipfile
+def width(f):      # vis.js reads the pictures of a .sog as rows of 1024 splats (scripts/sog_wrap.py makes them so)
+    b = zipfile.ZipFile(f).read("means_l.webp"); k = b[12:16]; return 1 + (int.from_bytes(b[21:25], "little") & 0x3fff) if k == b"VP8L" else 1 + int.from_bytes(b[24:27], "little") if k == b"VP8X" else 0
+bad += sorted({f"{q['url']}: pictures {width(P(q['url']))} wide, vis.js needs 1024 (scripts/sog_wrap.py)" for m in metas if m.get("vis") for q in m["parts"] if os.path.exists(P(q["url"])) and width(P(q["url"])) != 1024})
 stamps = set()
 for f in [f for f in os.listdir(out) if f.endswith((".js", ".html"))]:
     s = open(P(f)).read(); stamps |= set(re.findall(r'\?v=(\d+)"', s)) | set(re.findall(r'const BUILD = "(\d+)"', s))

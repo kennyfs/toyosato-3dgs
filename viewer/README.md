@@ -10,7 +10,7 @@ build step. One codebase serves every site; what differs is data.
 | `index.html`, `*.js` | this directory |
 | `lib/` | three.js r180 and Spark 2.4 (vendored, not in the repo) |
 | `scenes.json`, `scenes/` | the scenes: list, start pose, route, parts, sky; optional view cells, exposure, collision |
-| `site.json` | the site's texts per language, from `sites/<site>/viewer/site.json` |
+| `site.json` | the site's texts per language, from `sites/<site>/viewer/site.json`; `"test": true` in it marks a test build, whose menu has the switch "Draw every splat" (off at every start) |
 
 `scripts/viewer_build.sh OUT DATA SITE` assembles one (DATA: a folder with `scenes.json`, `scenes/` and `lib/`), hard-links
 the big files and checks that nothing is missing. `scripts/pages_deploy.sh` publishes a folder.
@@ -84,11 +84,20 @@ back from the GPU and nothing is merged. It draws front to back in slabs and mar
 indoors about 150 splats overlap in each pixel and 40 % of them lie behind what is already opaque.
 While only the automatic exposure still changes (seconds after a stop), the drawn splats are kept and just composed again with another gain.
 
-The lists are made for a normal view (a focal length of 1000 px). Zoomed in, what they leave out as too small is no longer small, so the viewer goes
-over to the finer list and then to every splat in the view; while moving on a phone it stays at the finer list. `?zfine=0` turns this off.
+Every sample point has two lists, made for a focal length of 1000 px. The fine one leaves out only what is hidden (< 0.03 px). Computers always draw it.
+It is too much for phones (Pixel 6a, corridor: 490k splats, 10 fps), so they draw it only where the focal length exceeds about 1480 px, as does a computer that
+cannot keep up; else the first list: the clusters that fill at least 6 px (outdoors 8) together (`colab/pvs_sum.py`). Not those with one splat of at least 1 px, as before:
+the far end of a corridor consists of nothing but smaller splats, and without them it was a smear. Merging those splats instead made a fog of it. Scenes with older
+lists (no `vis.fine`; the second list there is coarser, >= 3 px) draw every splat in the view instead. `?zfine=0` turns both off.
 
-Make one: `colab/pvs_build.sh` (models, `lattice.npz`) then `scripts/vis_pack.py`. The SOG parts stay valid files for Spark.
+The same list serves moving and still pictures, so nothing changes at a stop. `scripts/vis_swap.py` gives a scene lists when only some of its models are new
+(`pvs_build.py` runs on any CUDA GPU with 8 GB: 3 million splats and 3900 sample points take 7 minutes on an RTX 3070).
+Make one: `colab/pvs_build.sh` (models, `lattice.npz`), `scripts/vis_pack.py`, then `colab/pvs_sum.py` and `scripts/vis_lists.py` for the first list. The SOG parts stay valid files for Spark.
 The lists belong to one model: after any change of its splats they have to be computed again (a T4 does 3-5 sample points a second).
+
+Moving and still pictures have the same splats, so far places do not change at a start or a stop. Battery saver: 30 fps, on phones at pixel ratio 1 while moving and
+the screen's own at rest. Standard: the display's
+rate, and a lower resolution (both moving and still) on a device that cannot keep up. High: every pixel of the screen, and fewer frames instead.
 
 Measured on a Pixel 10 (cabled, chip power from the rail meters, `perfetto` android.power): battery saver 1.8 W walking at pixel ratio 1.5 against
 2.9 W for Spark at ratio 1; standard 60 fps at 3.1 W against 30 fps at 4.4 W; about half the GPU memory.
@@ -97,7 +106,8 @@ Measured on a Pixel 10 (cabled, chip power from the rail meters, `perfetto` andr
 | --- | --- |
 | `vis=0` | show the scene with Spark (also what `edit=1` does) |
 | `slabs=N` | front to back in N steps (desktop 8, touch 4); 0: back to front, straight into the picture |
-| `vmove=1|2`, `vstill=1|2` | list level while moving / for the frame that stays: 1 = splats that fill >= 1 px, 2 = >= 3 px |
+| `vmove=1|2`, `vstill=1|2` | list level while moving / for the frame that stays: 1 = splats that fill >= 1 px, 2 = >= 3 px (both 1 by default: with 2 while moving, bright windows change at every start and stop) |
+| `lists=0` | every splat in the view, as in a scene without lists (`vis.all`) |
 
 Where `vis.js` cannot work, the page says so in the console and draws the scene with Spark: a program that does not link, a worker that does not
 start, canvas pixels that the browser randomises (`resistFingerprinting`, Tor, LibreWolf), or a GPU that leaves out every splat without an error.
@@ -122,5 +132,6 @@ THREE.Clock();`, so that line has to stay unique in `index.html`.
 
 `tools/ff_check.py SITE OUT` (on a Colab VM through `colab/ff_check.sh`) opens the viewer in a real Firefox, also with the limits of phones and in
 private and fingerprint-resisting modes, and compares the pictures with Chromium's. It draws in software, so it says nothing about speed.
+`tools/fuzz.js` uses the viewer at random on a real device (through `tools/remote.py`), draws pictures twice and reports tiles that differ.
 `tools/remote.py` serves the viewer to a browser on another device (a phone, through an SSH tunnel), collects the page's errors here and runs
 JavaScript in it, for browsers without a debugger at hand.

@@ -184,6 +184,7 @@
     <div id="moverow" hidden><div class="cap" id="movel"></div><div class="group seg" id="move" role="radiogroup" aria-labelledby="movel"></div></div>
     <label class="switch" id="aerow" hidden><span id="ael"></span><input id="ae" type="checkbox" role="switch" checked autocomplete="off"></label>
     <label class="switch" id="celllockrow" hidden><span id="celllockl"></span><input id="celllock" type="checkbox" role="switch" autocomplete="off"></label>
+    <label class="switch" id="everyrow" hidden><span id="everyl"></span><input id="every" type="checkbox" role="switch" autocomplete="off"></label>
     <label class="switch" id="syncrow" hidden><span id="syncl"></span><input id="sync" type="checkbox" role="switch" autocomplete="off"></label>
     <div id="alignslot" class="wide"></div>
     <div id="editslot" class="wide" hidden></div>
@@ -201,20 +202,20 @@
 <script type="module">
 import * as THREE from "three";
 import { SparkRenderer, SplatMesh } from "@sparkjsdev/spark";
-import { Joysticks, shouldShowJoysticks } from "./joystick.js?v=12271000";
-import { FlyControls, forControl } from "./fly.js?v=12271000";
-import { LANGS, STR, applySite, pickLang, saveLang } from "./i18n.js?v=12271000";
-import { Frames, QUALITIES, saveQuality } from "./frames.js?v=12271000";
-import { Perf } from "./perf.js?v=12271000";
-import { loadCollider } from "./collide.js?v=12271000";
-import { TabSync } from "./sync.js?v=12271000";
-import { Align } from "./align.js?v=12271000";
+import { Joysticks, shouldShowJoysticks } from "./joystick.js?v=12290215";
+import { FlyControls, forControl } from "./fly.js?v=12290215";
+import { LANGS, STR, applySite, pickLang, saveLang } from "./i18n.js?v=12290215";
+import { Frames, QUALITIES, saveQuality } from "./frames.js?v=12290215";
+import { Perf } from "./perf.js?v=12290215";
+import { loadCollider } from "./collide.js?v=12290215";
+import { TabSync } from "./sync.js?v=12290215";
+import { Align } from "./align.js?v=12290215";
 // cellNow, aeS, curveC and curveG are for the test hook that colab/cells_check.py puts in front of "const clock".
-import { cellNow, lockedCell, away, lockCell, aeS, curveC, curveG, setupCells, startScene, locate, inView, stepCells, autoExposure, drawTarget, finishFrame } from "./cells.js?v=12271000";
-import { installWorkers, limitSh, lodOf, uploadOne, freeCopies, dropTree, initTree } from "./memory.js?v=12271000";
-import { Vis, canVis } from "./vis.js?v=12271000";
-import { $, Help, Panel, fillSlider, icon, segmented, setupFocus, store } from "./ui.js?v=12271000";
-const BUILD = "12271000"; // shown by ?debug=1, so a cached page cannot pass for a new one: bump it with the ?v= stamps
+import { cellNow, lockedCell, away, lockCell, aeS, curveC, curveG, setupCells, startScene, locate, inView, stepCells, autoExposure, drawTarget, finishFrame } from "./cells.js?v=12290215";
+import { installWorkers, limitSh, lodOf, uploadOne, freeCopies, dropTree, initTree } from "./memory.js?v=12290215";
+import { Vis, canVis } from "./vis.js?v=12290215";
+import { $, Help, Panel, fillSlider, icon, segmented, setupFocus, store } from "./ui.js?v=12290215";
+const BUILD = "12290215"; // shown by ?debug=1, so a cached page cannot pass for a new one: bump it with the ?v= stamps
 
 const params = new URLSearchParams(location.search);
 const off = (k) => params.get(k) === "0"; // ?name=0 switches one of the savings below off, for comparisons (list: README.md)
@@ -253,7 +254,7 @@ if (servedBuild && servedBuild !== BUILD) {
   try { again = sessionStorage.getItem("build") === servedBuild; sessionStorage.setItem("build", servedBuild); } catch {}
   if (!again) { location.reload(); await new Promise(() => {}); }
 }
-applySite(await fetch("site.json", { cache: "no-store" }).then((r) => (r.ok ? r.json() : null)).catch(() => null));
+const site = await fetch("site.json", { cache: "no-store" }).then((r) => (r.ok ? r.json() : null)).catch(() => null); applySite(site);
 const startIdx = Math.max(0, metas.findIndex((m) => m.id === params.get("scene")));
 const extFor = (m) => (params.get("ext") === "1" ? true : params.get("ext") === "0" ? false : !!m?.ext);
 const EXT = extFor(metas[startIdx]);
@@ -336,7 +337,7 @@ function applyLang() {
   $("ttl").textContent = name; $("subtitle").textContent = sub ?? ""; $("subtitle").hidden = !sub;
   tip("toggle", L.menu, touch ? "" : "H"); tip("close", L.close); tip("help1", L.help, touch ? "" : "?"); tip("help2", L.help, touch ? "" : "?");
   tip("prev", L.prev, touch ? "" : "["); tip("next", L.next, touch ? "" : "]"); $("reset").textContent = L.reset; if (!touch) $("reset").title = "0";
-  for (const [id, k] of [["scenel", "scene"], ["routel", "route"], ["speedl", "speed"], ["qualityl", "quality"], ["movel", "move"], ["ael", "exposure"], ["celllockl", "lockCell"], ["syncl", "sync"], ["langl", "lang"]]) $(id).textContent = L[k];
+  for (const [id, k] of [["scenel", "scene"], ["routel", "route"], ["speedl", "speed"], ["qualityl", "quality"], ["movel", "move"], ["ael", "exposure"], ["celllockl", "lockCell"], ["everyl", "everySplat"], ["syncl", "sync"], ["langl", "lang"]]) $(id).textContent = L[k];
   qualitySeg.label((v) => L.qualities[v]); moveSeg.label((v) => L.moves[v]);
   $("lockhint").textContent = touch ? L.fsHint : L.lockhint; $("about").innerHTML = L.about;
   joy?.setLabels(L.touch.move, L.touch.look);
@@ -602,6 +603,8 @@ function tendParts() {
 function showLock(c) { lockCell(c); $("celllock").checked = c >= 0; if (c >= 0) params.set("cell", c); else params.delete("cell"); }
 function setLock(on) { showLock(on ? cellNow : -1); history.replaceState(null, "", `?${params}`); locate(); manageParts(); frames.invalidate(); }
 $("celllock").onchange = () => setLock($("celllock").checked);
+// Only in a test build ("test": true in site.json): draw every splat in the view instead of the ones the visibility lists name, to compare. Off after every start.
+$("every").checked = false; $("every").onchange = () => { if (vis) vis.every = $("every").checked; frames.invalidate(); };
 let placeShown = -2; // name of the camera's cell, top left
 function showPlace(c) {
   const k = c + (lockedCell >= 0 ? 100 : 0); if (k === placeShown) return;
@@ -644,11 +647,11 @@ async function load(i) {
     cell: q.cell, m: q.m, always: q.always, fade: q.always ? 1 : 0, box: q.min && q.max ? new THREE.Box3(V(q.min), V(q.max)) : null, mesh: null, state: 0, got: 0, tot: 0 })); // state: 0 idle, 1 loading, 2 shown, 3 failed
   $("load").className = ""; $("loadtxt").textContent = L.loadingScene(sceneName(cur)); $("loadmb").textContent = ""; $("bar").firstElementChild.style.width = "0"; placeShown = -2;
   loadingView = true; loadDone = false; settledAt = readySince = 0; lastAdd = performance.now();
-  if (visFor(cur)) try { vis ??= new Vis({ renderer, camera, invalidate: () => frames.invalidate(), sh: SH, slabs: parseInt(params.get("slabs") ?? (touch ? "4" : "8"), 10) || 0, version: "?v=12271000" }); vis.onFail = visFailed; if (vis.failed) throw new Error(vis.failed); vis.open(cur.vis, cur.parts); }
+  if (visFor(cur)) try { vis ??= new Vis({ renderer, camera, invalidate: () => frames.invalidate(), sh: SH, slabs: parseInt(params.get("slabs") ?? (touch ? "4" : "8"), 10) || 0, version: "?v=12290215" }); vis.onFail = visFailed; if (vis.failed) throw new Error(vis.failed); vis.open(off("lists") ? { ...cur.vis, all: true } : cur.vis, cur.parts); }
     catch (e) { vis?.close(); renderer.resetState(); visFailed(e.message); }
   else vis?.close();
   spark.visible = !vis?.on; frames.vis = vis?.on ? vis : null; frames.setQuality(frames.quality);
-  const lc = parseInt(params.get("cell") ?? "", 10); showLock(cur.cells && lc >= 0 && lc < (cur.cells.names?.length ?? 1) ? lc : -1); $("celllockrow").hidden = !cur.cells;
+  const lc = parseInt(params.get("cell") ?? "", 10); showLock(cur.cells && lc >= 0 && lc < (cur.cells.names?.length ?? 1) ? lc : -1); $("celllockrow").hidden = !cur.cells; $("everyrow").hidden = !(site?.test && vis?.on && !vis.cfg.all);
   goto(cur.start);
   if (pendingPose) { setPose(pendingPose); pendingPose = null; }
   if (!cur.to_merged) params.delete("at");
@@ -666,7 +669,7 @@ for (const [i, m] of metas.entries()) $("scene").add(new Option(sceneName(m), i)
 $("scenerow").hidden = metas.length < 2;
 let edit = null;
 if (EDIT) {
-  const { EditTools } = await import("./edit.js?v=12271000"); $("editslot").hidden = false;
+  const { EditTools } = await import("./edit.js?v=12290215"); $("editslot").hidden = false;
   edit = new EditTools({ slot: $("editslot"), scene, frames, params, pose: () => cur && getPose(), save: () => history.replaceState(null, "", `?${params}`),
     frame: () => { const P = toMerged(cur); return P && P.clone().invert().multiply(new THREE.Matrix4().makeRotationZ(ANG(cur))); } });
 }
@@ -711,7 +714,7 @@ function drawFrame() {
   if (vis?.on) {
     const { x, y } = renderer.getDrawingBufferSize(vsize);
     for (const [i, p] of parts.entries()) if (p.mesh) vis.look(i, p.mesh.recolor.r, p.mesh.visible ? p.mesh.opacity : 0);
-    vis.project(x, y); renderer.setRenderTarget(to); renderer.render(scene, camera); vis.draw(x, y);
+    vis.prepare(x, y); renderer.setRenderTarget(to); renderer.render(scene, camera); vis.draw(x, y);
   } else { renderer.setRenderTarget(to); renderer.render(scene, camera); }
   renderer.setRenderTarget(null);
   finishFrame(aeOn);
